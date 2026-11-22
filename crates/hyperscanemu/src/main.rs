@@ -145,13 +145,14 @@ fn run_headless(
 fn trace_headless_frame(emulator: &Emulator, frame: u64) {
     let cd = emulator.cd_servo_state();
     eprintln!(
-        "frame {frame}: PC {:08x}, CD sector {}, seek {}, skip {}, speed {}x, found {}",
+        "frame {frame}: PC {:08x}, CD sector {}, seek {}, skip {}, speed {}x, found {}, audio {}",
         emulator.cpu().pc(),
         cd.current_sector,
         cd.seek_lba,
         cd.skip,
         cd.speed,
         cd.frame_found,
+        emulator.audio_samples().len() / 2,
     );
     if std::env::var_os("HYPERSCANEMU_PLAYBACK_TRACE").is_some() {
         let pointer = emulator.bus().read_u32(0xa015_1040).unwrap_or(0);

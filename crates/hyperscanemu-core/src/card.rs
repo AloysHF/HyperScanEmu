@@ -45,6 +45,9 @@ pub(crate) struct CardDevice {
     command: Vec<u8>,
     response: Vec<bool>,
     response_index: usize,
+    /// Payload of the most recent response (no framing or CRC); used by the
+    /// direct transaction path.
+    last_payload: Vec<u8>,
 }
 
 impl CardDevice {
@@ -56,6 +59,7 @@ impl CardDevice {
         self.command.clear();
         self.response.clear();
         self.response_index = 0;
+        self.last_payload.clear();
     }
 
     pub(crate) fn insert(&mut self, image: CardImage) -> Option<CardImage> {
@@ -141,6 +145,31 @@ impl CardDevice {
         }
     }
 
+    /// Direct transaction for the native card services: feed a command's
+    /// bytes through the same protocol path the pulse decoder uses and
+    /// return the response payload bytes (without the framing, parity and
+    /// CRC the pulse level adds). An absent card yields an empty response.
+    // Wired into the resident card services once their trampoline entries
+    // are measured (LLE run pending).
+    #[allow(dead_code)]
+    pub(crate) fn direct_transact(&mut self, command: &[u8]) -> Vec<u8> {
+        if self.image.is_none() {
+            return Vec::new();
+        }
+        // Reuse the pulse-level command assembly: first byte carries 7 bits,
+        // the rest 8 bits each.
+        self.command.clear();
+        self.received_byte = command[0] & 0x7f;
+        self.command.push(self.received_byte);
+        self.received_byte = 0;
+        self.bit_position = 0;
+        for byte in &command[1..] {
+            self.command.push(*byte);
+        }
+        self.check_command();
+        std::mem::take(&mut self.last_payload)
+    }
+
     fn check_command(&mut self) {
         let Some(opcode) = self.command.first().copied() else {
             return;
@@ -200,6 +229,7 @@ impl CardDevice {
     }
 
     fn make_response(&mut self, data: &[u8], add_crc: bool) {
+        self.last_payload = data.to_vec();
         self.response_index = 0;
         self.response.clear();
         self.add_response_byte(0, false);
@@ -374,6 +404,38 @@ mod tests {
 
         assert_eq!(image.bytes()[12], 0x55);
         assert!(image.is_dirty());
+    }
+
+    #[test]
+    fn direct_transactions_match_the_pulse_path() {
+        let mut bytes = [0; CARD_SIZE];
+        bytes[10] = 0xa5;
+        let mut card = CardDevice::default();
+        card.insert(CardImage::from_bytes(&bytes).unwrap());
+
+        assert_eq!(card.direct_transact(&[0x26]), vec![0, 0]);
+
+        let mut rid = [0; 9];
+        rid[0] = 0x78;
+        assert_eq!(card.direct_transact(&rid)[..2], [0x11, 0]);
+
+        let mut read = [0; 9];
+        read[0] = 0x01;
+        read[1] = 10;
+        assert_eq!(card.direct_transact(&read), vec![10, 0xa5]);
+
+        let mut write = [0; 9];
+        write[0] = 0x53;
+        write[1] = 12;
+        write[2] = 0x55;
+        assert_eq!(card.direct_transact(&write), vec![12, 0x55]);
+        assert_eq!(card.eject().unwrap().bytes()[12], 0x55);
+
+        let mut card = CardDevice::default();
+        assert!(
+            card.direct_transact(&[0x26]).is_empty(),
+            "no card, no response"
+        );
     }
 
     #[test]
