@@ -139,6 +139,23 @@ fn run_headless(
         standalone::save_png(path, &emulator)?;
         println!("wrote screenshot to {}", path.display());
     }
+    save_card_if_dirty(&mut emulator, card)?;
+    Ok(())
+}
+
+/// Write the card image back if the guest modified it (RFID saves).
+fn save_card_if_dirty(emulator: &mut Emulator, path: Option<&Path>) -> Result<()> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    let Some(card) = emulator.eject_card() else {
+        return Ok(());
+    };
+    if !card.is_dirty() {
+        return Ok(());
+    }
+    fs::write(path, card.bytes()).with_context(|| format!("failed to write {}", path.display()))?;
+    println!("saved card to {}", path.display());
     Ok(())
 }
 

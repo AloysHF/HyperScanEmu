@@ -178,6 +178,16 @@ fn run_window(mut emulator: Emulator, options: &PlayOptions) -> Result<()> {
             title_timer = Instant::now();
         }
     }
+    // RFID saves: write the card image back when the guest changed it.
+    if let Some(path) = options.card.as_deref() {
+        if let Some(card) = emulator.eject_card() {
+            if card.is_dirty() {
+                std::fs::write(path, card.bytes())
+                    .with_context(|| format!("failed to write {}", path.display()))?;
+                eprintln!("saved card to {}", path.display());
+            }
+        }
+    }
     Ok(())
 }
 
