@@ -18,7 +18,7 @@
 use crate::{
     iso9660,
     state::{StateReader, StateWriter},
-    Bus, DiscImage, EmulatorError, Score7,
+    Bus, DiscImage, EmulatorError, Score7, CARD_SIZE,
 };
 
 /// Context pointer every service trampoline installs in `r28`.
@@ -112,11 +112,13 @@ pub mod entry {
     /// Memory-control unlock sequence plus a status query.
     pub const MEM_CONTROL: u32 = 0x08e4;
     pub const FRAME_TICK: u32 = 0xc500;
-    // Card reader cluster. Deep targets disassembled from the resident BIOS:
+    // Card reader cluster, fully disassembled from the resident BIOS:
     // 0x810 -> a0019760 reader init, 0x814 -> a001a990 power on, 0x818 ->
-    // a001aa18 power off, 0x81c -> a001aa44 presence, 0x820 -> a001aa90 get
-    // UID, 0x824/0x828 -> a001aad4/a001ab88 block transfers. Block-transfer
-    // argument conventions are provisional pending the LLE oracle run.
+    // a001aa18 power off, 0x81c -> a001aa44 presence (0x80000000|byte or 0),
+    // 0x820 -> a001aa90 get UID (u32 from context bytes), 0x824 ->
+    // a001aad4 block read (returns the context buffer pointer 0xa0042af0),
+    // 0x828 -> a001ab88 block write (source pointer, card address, length;
+    // returns 1 complete / 0 failed).
     pub const CARD_READER_INIT: u32 = 0x0810;
     pub const CARD_POWER_ON: u32 = 0x0814;
     pub const CARD_POWER_OFF: u32 = 0x0818;
@@ -575,26 +577,44 @@ impl ResidentServices {
                 cpu.set_register(4, uid)?;
                 self.return_register(cpu, entry)
             }
+            // Block read (a001aad4): r4 = start card address, r5 = byte
+            // count. The BIOS sends the auto-incrementing address and stores
+            // the received bytes in its context buffer at 0xa0042af0, then
+            // returns that pointer; the game reads the data from DRAM.
             entry::CARD_READ => {
+                const CARD_BLOCK_BUFFER: u32 = 0xa004_2af0;
                 let address = cpu.register(4).unwrap_or(0) as u8;
+                let count = (cpu.register(5).unwrap_or(0) as usize).min(CARD_SIZE);
                 let mut command = [0_u8; 9];
                 command[0] = 0x01;
-                command[1] = address;
-                let response = bus.card_transact(&command);
-                let value = response.get(1).copied().unwrap_or(0);
-                cpu.set_register(4, u32::from(value))?;
+                for index in 0..count {
+                    command[1] = address.wrapping_add(index as u8);
+                    let response = bus.card_transact(&command);
+                    let value = response.get(1).copied().unwrap_or(0);
+                    bus.write_u8(CARD_BLOCK_BUFFER + index as u32, value)?;
+                }
+                cpu.set_register(4, CARD_BLOCK_BUFFER)?;
                 self.return_register(cpu, entry)
             }
+            // Block write (a001ab88): r4 = source pointer in guest memory,
+            // r5 = card address, r6 = length. Each byte is retried up to 16
+            // times until the card acknowledges; the BIOS returns 1 when all
+            // bytes went through and 0 otherwise.
             entry::CARD_WRITE => {
-                let address = cpu.register(4).unwrap_or(0) as u8;
-                let value = cpu.register(5).unwrap_or(0) as u8;
+                let source = cpu.register(4).unwrap_or(0);
+                let address = cpu.register(5).unwrap_or(0) as u8;
+                let count = (cpu.register(6).unwrap_or(0) as usize).min(CARD_SIZE);
                 let mut command = [0_u8; 9];
                 command[0] = 0x53;
-                command[1] = address;
-                command[2] = value;
-                let response = bus.card_transact(&command);
-                let written = u32::from(response.len() >= 2);
-                cpu.set_register(4, written)?;
+                let mut complete = true;
+                for index in 0..count {
+                    let value = bus.read_u8(source.wrapping_add(index as u32)).unwrap_or(0);
+                    command[1] = address.wrapping_add(index as u8);
+                    command[2] = value;
+                    let response = bus.card_transact(&command);
+                    complete &= response.len() >= 2;
+                }
+                cpu.set_register(4, u32::from(complete))?;
                 self.return_register(cpu, entry)
             }
             entry::FRAME_TICK => {
