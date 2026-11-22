@@ -375,6 +375,21 @@ impl Bus {
         self.devices.set_input(input);
     }
 
+    /// Whether a card image is inserted.
+    pub(crate) fn card_inserted(&self) -> bool {
+        self.devices.card_inserted()
+    }
+
+    /// Reset the card protocol state.
+    pub(crate) fn reset_card_protocol(&mut self) {
+        self.devices.reset_card_protocol();
+    }
+
+    /// Run one card protocol transaction.
+    pub(crate) fn card_transact(&mut self, command: &[u8]) -> Vec<u8> {
+        self.devices.card_transact(command)
+    }
+
     pub fn insert_card(&mut self, card: CardImage) -> Option<CardImage> {
         self.devices.insert_card(card)
     }

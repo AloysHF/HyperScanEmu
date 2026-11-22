@@ -509,6 +509,21 @@ impl Spg290Devices {
         self.video.cycles_until_frame_end()
     }
 
+    /// Whether a card image is inserted.
+    pub(crate) fn card_inserted(&self) -> bool {
+        self.card.has_card()
+    }
+
+    /// Reset the card protocol state (reader power-on reinitialization).
+    pub(crate) fn reset_card_protocol(&mut self) {
+        self.card.reset();
+    }
+
+    /// Run one card protocol transaction without GPIO bit-banging.
+    pub(crate) fn card_transact(&mut self, command: &[u8]) -> Vec<u8> {
+        self.card.direct_transact(command)
+    }
+
     pub(crate) fn take_audio_dma_request(&mut self) -> Option<AudioDmaRequest> {
         self.audio.take_dma_request()
     }

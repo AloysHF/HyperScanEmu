@@ -62,6 +62,10 @@ impl CardDevice {
         self.last_payload.clear();
     }
 
+    pub(crate) fn has_card(&self) -> bool {
+        self.image.is_some()
+    }
+
     pub(crate) fn insert(&mut self, image: CardImage) -> Option<CardImage> {
         let previous = self.image.replace(image);
         self.reset();
