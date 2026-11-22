@@ -65,6 +65,8 @@ reports a load error during automatic selection. HLE stops with a diagnostic
 when a game calls an unimplemented firmware service. See
 [Architecture](docs/Architecture.md) for the boot modes.
 
+Use `--card <PATH>` to insert a 120-byte RFID card image.
+
 See the [Standalone Emulator](docs/Standalone-Emulator.md) guide for options,
 keyboard controls, headless capture, and diagnostic CLI workflows.
 

@@ -1,7 +1,7 @@
 use crate::{
+    cycles_per_instruction,
     resident_services::{ResidentError, ResidentFetch, ResidentServices},
     Bus, CardImage, DiscImage, EmulatorError, Firmware, InputState, Score7, StepOutcome,
-    CYCLES_PER_INSTRUCTION_ESTIMATE,
 };
 
 pub const DISPLAY_WIDTH: usize = 640;
@@ -234,7 +234,7 @@ impl Emulator {
             self.cpu.step(&mut self.bus)?
         };
         if !matches!(outcome, StepOutcome::Exception { width: 0, .. }) {
-            self.bus.tick(CYCLES_PER_INSTRUCTION_ESTIMATE)?;
+            self.bus.tick(cycles_per_instruction())?;
         }
         if let Some(disc) = &self.disc {
             self.bus.service_cd(disc)?;
@@ -393,7 +393,7 @@ impl Emulator {
 
     pub fn run_frame(&mut self) -> Result<(), EmulatorError> {
         let cycles = self.bus.cycles_until_frame_end();
-        let instructions = cycles.div_ceil(CYCLES_PER_INSTRUCTION_ESTIMATE);
+        let instructions = cycles.div_ceil(cycles_per_instruction());
         self.run_instructions(instructions)?;
         let (width, height) = self.bus.render_frame(&mut self.framebuffer)?;
         self.bus.drain_audio_samples(&mut self.audio_samples);

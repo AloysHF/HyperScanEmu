@@ -69,6 +69,7 @@ hyperscan-emu game.zip --hle-boot
 | `<MEDIA>` | — | Path to BIN, CUE, or ZIP game media. |
 | `--system-dir <DIR>` | `system` | Directory containing the `hyperscanemu/` firmware folder. |
 | `--hle-boot` | off | Boot the game directly without firmware (HLE boot path). |
+| `--card <PATH>` | none | Insert a 120-byte RFID card image at boot (card saves and character scans). |
 | `-s, --scale <1-8>` | `1` | Initial integer window scale. |
 | `-f, --fullscreen` | off | Open a borderless desktop-sized window. |
 | `-v, --volume <0-100>` | `100` | Host audio volume; zero disables audio. |
@@ -148,6 +149,8 @@ Optional environment variables:
 | Variable | Effect |
 |---|---|
 | `HYPERSCANEMU_FRAME_TRACE_INTERVAL` | Print frame state every N frames during headless runs. |
+| `HYPERSCANEMU_TRACE_SERVICE_CALLS` | Log firmware service calls, GPIO card edges, and timer raises to stderr. |
+| `HYPERSCANEMU_CPI` | Override the cycles-per-instruction estimate (default 6). Rescales how much emulated time each executed instruction costs. |
 | `HYPERSCANEMU_TRACE_CD_SUBCODE` | Include CD subcode details in the CD command trace. |
 
 ## Current compatibility

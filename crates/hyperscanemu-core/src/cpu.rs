@@ -3,6 +3,26 @@ use crate::{Bus, EmulatorError};
 pub const RESET_PC: u32 = 0x9f00_0000;
 pub const CYCLES_PER_INSTRUCTION_ESTIMATE: u64 = 6;
 
+/// Runtime CPI override for pacing experiments (HYPERSCANEMU_CPI): the
+/// flat per-instruction estimate applies everywhere consistently, so the
+/// value only rescales how much emulated time each executed instruction
+/// costs. Read once at startup.
+fn cpi_override() -> Option<u64> {
+    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        std::env::var("HYPERSCANEMU_CPI")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value != 0)
+    })
+}
+
+/// Cycles charged per executed instruction (HYPERSCANEMU_CPI override or
+/// the flat estimate).
+pub fn cycles_per_instruction() -> u64 {
+    cpi_override().unwrap_or(CYCLES_PER_INSTRUCTION_ESTIMATE)
+}
+
 const FLAG_V: u32 = 1 << 0;
 const FLAG_C: u32 = 1 << 1;
 const FLAG_Z: u32 = 1 << 2;
@@ -252,7 +272,7 @@ impl Score7 {
             }
             _ => unreachable!(),
         };
-        self.cycles = self.cycles.wrapping_add(CYCLES_PER_INSTRUCTION_ESTIMATE);
+        self.cycles = self.cycles.wrapping_add(cycles_per_instruction());
         Ok(outcome)
     }
 
