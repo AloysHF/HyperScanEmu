@@ -235,7 +235,7 @@ impl BiosActivity {
     /// the caller can dump a handoff snapshot or a service-call register
     /// dump.
     pub fn note_fetch(&mut self, pc: u32, cycles: u64) -> FetchEvent {
-        if !self.enabled {
+        if !self.enabled && !self.service_trace {
             return FetchEvent::None;
         }
         self.instructions += 1;

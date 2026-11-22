@@ -210,7 +210,9 @@ impl Score7 {
                     self.cycles,
                     self.service_register_dump()
                 );
-                if entry == 0x89c {
+                if entry == 0x89c
+                    || matches!(entry, 0x80c | 0x818 | 0x824 | 0x830 | 0x83c | 0x848 | 0x854)
+                {
                     for index in [1usize, 4] {
                         if let Some(address) = self.register(index) {
                             let bytes: Vec<String> = (0..64u32)
