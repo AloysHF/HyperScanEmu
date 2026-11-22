@@ -117,7 +117,18 @@ fn run_headless(
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|interval| *interval != 0);
+    let input_script =
+        parse_input_script(std::env::var("HYPERSCANEMU_INPUT_SCRIPT").ok().as_deref());
     for frame in 1..=frames {
+        if !input_script.is_empty() {
+            let mut state = hyperscanemu_core::InputState::default();
+            for &(start, button, until) in &input_script {
+                if frame >= start && frame < until {
+                    state.controllers[0].set_button(button, true);
+                }
+            }
+            emulator.set_input(state);
+        }
         if let Err(error) = emulator.run_frame() {
             report_headless_fault(&emulator, &error);
             return Err(error.into());
@@ -141,6 +152,34 @@ fn run_headless(
     }
     save_card_if_dirty(&mut emulator, card)?;
     Ok(())
+}
+
+/// Headless menu navigation: `HYPERSCANEMU_INPUT_SCRIPT="frame:button,..."`
+/// presses a controller-0 button for 20 frames from the given frame.
+fn parse_input_script(spec: Option<&str>) -> Vec<(u64, hyperscanemu_core::ControllerButton, u64)> {
+    use hyperscanemu_core::ControllerButton;
+    let Some(spec) = spec else {
+        return Vec::new();
+    };
+    const HOLD_FRAMES: u64 = 20;
+    spec.split(',')
+        .filter_map(|entry| {
+            let (frame, button) = entry.split_once(':')?;
+            let frame = frame.trim().parse::<u64>().ok()?;
+            let button = match button.trim().to_ascii_lowercase().as_str() {
+                "start" => ControllerButton::Start,
+                "select" => ControllerButton::Select,
+                "green" => ControllerButton::Green,
+                "red" => ControllerButton::Red,
+                "blue" => ControllerButton::Blue,
+                "yellow" => ControllerButton::Yellow,
+                "l" => ControllerButton::LeftShoulder,
+                "r" => ControllerButton::RightShoulder,
+                _ => return None,
+            };
+            Some((frame, button, frame + HOLD_FRAMES))
+        })
+        .collect()
 }
 
 /// Write the card image back if the guest modified it (RFID saves).
