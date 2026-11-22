@@ -24,6 +24,10 @@ pub(crate) struct Cli {
     #[arg(long = "hle-boot")]
     pub(crate) hle_boot: bool,
 
+    /// Path to a 120-byte RFID card image to insert at boot
+    #[arg(long, value_name = "PATH")]
+    pub(crate) card: Option<PathBuf>,
+
     /// Initial integer window scale
     #[arg(short, long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=8))]
     pub(crate) scale: u32,
@@ -71,6 +75,7 @@ pub(crate) struct PlayOptions {
     pub(crate) system_dir: PathBuf,
     pub(crate) media: PathBuf,
     pub(crate) hle_boot: bool,
+    pub(crate) card: Option<PathBuf>,
     pub(crate) scale: u32,
     pub(crate) fullscreen: bool,
     pub(crate) volume: u16,

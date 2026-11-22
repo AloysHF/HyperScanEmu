@@ -46,6 +46,7 @@ fn main() -> Result<()> {
             &args.system_dir,
             media,
             args.hle_boot,
+            args.card.as_deref(),
             frames,
             args.output.as_deref(),
             args.screenshot.as_deref(),
@@ -57,6 +58,7 @@ fn main() -> Result<()> {
         system_dir: args.system_dir.clone(),
         media: media.to_path_buf(),
         hle_boot: args.hle_boot,
+        card: args.card.clone(),
         scale: args.scale,
         fullscreen: args.fullscreen,
         volume: args.volume,
@@ -67,6 +69,19 @@ fn main() -> Result<()> {
         output: args.output.clone(),
     };
     standalone::run(options)
+}
+
+/// Load a 120-byte RFID card image and insert it before boot.
+fn insert_card(emulator: &mut Emulator, path: Option<&Path>) -> Result<()> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let card = hyperscanemu_core::CardImage::from_bytes(&bytes)
+        .with_context(|| format!("{} is not a 120-byte card image", path.display()))?;
+    emulator.insert_card(card);
+    println!("inserted card from {}", path.display());
+    Ok(())
 }
 
 fn inspect_disc(media: &Path) -> Result<()> {
@@ -83,6 +98,7 @@ fn run_headless(
     system_dir: &Path,
     media: &Path,
     force_hle: bool,
+    card: Option<&Path>,
     frames: u64,
     output: Option<&Path>,
     screenshot: Option<&Path>,
@@ -93,6 +109,7 @@ fn run_headless(
         None => Emulator::new_hle(),
     };
     emulator.attach_disc(disc);
+    insert_card(&mut emulator, card)?;
     if emulator.boot_mode() == hyperscanemu_core::BootMode::Hle {
         emulator.boot_hle()?;
     }

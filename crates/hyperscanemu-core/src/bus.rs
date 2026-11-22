@@ -37,6 +37,9 @@ pub struct Bus {
     bios_trace: BiosActivity,
     handoff_dram: Option<Vec<u8>>,
     execution_pc: u32,
+    /// Set by any device-register write until the emulator polls it; the
+    /// idle-loop fast-forward refuses to skip write loops.
+    mmio_write_activity: bool,
 }
 
 impl Bus {
@@ -60,6 +63,7 @@ impl Bus {
             bios_trace: BiosActivity::new(),
             handoff_dram: None,
             execution_pc: 0,
+            mmio_write_activity: false,
         }
     }
 
@@ -68,6 +72,7 @@ impl Bus {
         self.internal_sram.fill(0);
         self.boot_source = BootSource::ExternalRom;
         self.devices.reset();
+        self.mmio_write_activity = false;
         self.bios_trace = BiosActivity::new();
     }
 
@@ -303,6 +308,7 @@ impl Bus {
     }
 
     fn write_mmio_u32(&mut self, address: u32, value: u32) -> Result<(), EmulatorError> {
+        self.mmio_write_activity = true;
         self.devices.write_u32(address, value)?;
         if self.devices.external_rom_selected() {
             self.boot_source = BootSource::ExternalRom;
@@ -524,6 +530,28 @@ impl Bus {
             self.devices.complete_cd_dma(pointer);
         }
         Ok(())
+    }
+
+    /// Whether a device-register write happened since the last poll; the
+    /// idle-loop fast-forward uses this to refuse skipping write loops.
+    pub fn take_mmio_write_activity(&mut self) -> bool {
+        std::mem::take(&mut self.mmio_write_activity)
+    }
+
+    /// Cycles until the next timed peripheral event (frame end, timer
+    /// compare, I2C transfer): the idle-loop fast-forward advances by this.
+    pub fn cycles_until_next_event(&self) -> Option<u64> {
+        let mut next = Some(self.cycles_until_frame_end());
+        if let Some(timer) = self.devices.cycles_until_timer_event() {
+            next = next.map_or(Some(timer), |bound| Some(bound.min(timer)));
+        }
+        if let Some(i2c) = self.devices.cycles_until_i2c_event() {
+            next = next.map_or(Some(i2c), |bound| Some(bound.min(i2c)));
+        }
+        if let Some(cd) = self.devices.cycles_until_cd_event() {
+            next = next.map_or(Some(cd), |bound| Some(bound.min(cd)));
+        }
+        next
     }
 
     pub fn cycles_until_frame_end(&self) -> u64 {
@@ -1073,6 +1101,8 @@ mod tests {
         bus.write_u32(0x0806_006c, RAW_SECTOR_SIZE as u32).unwrap();
         bus.write_u32(0x0806_0044, 0).unwrap();
 
+        // The seek delay (~100 ms) passes, then one sector period delivers.
+        bus.tick(CPU_CLOCK_HZ / 5).unwrap();
         bus.tick(CPU_CLOCK_HZ / 75).unwrap();
         bus.service_cd(&disc).unwrap();
 
@@ -1097,6 +1127,8 @@ mod tests {
             .unwrap();
         bus.write_u32(0x0806_0044, 0).unwrap();
 
+        // The seek delay (~100 ms) passes, then one sector period delivers.
+        bus.tick(CPU_CLOCK_HZ / 5).unwrap();
         bus.tick(CPU_CLOCK_HZ / 75).unwrap();
         bus.service_cd(&disc).unwrap();
 

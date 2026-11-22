@@ -82,10 +82,12 @@ impl CardDevice {
         self.line_state = state;
         let pulse_cycles = std::mem::take(&mut self.elapsed_cycles);
         if state {
+            self.edge_trace(state, pulse_cycles);
             return;
         }
 
         let radio_clocks = pulse_cycles.saturating_mul(113) / 900;
+        self.edge_trace(state, pulse_cycles);
         if radio_clocks < 1_000 {
             if radio_clocks >= 500 {
                 self.received_byte |= 1 << self.bit_position;
@@ -119,6 +121,24 @@ impl CardDevice {
         self.image.is_some()
             && bit_index < self.response.len()
             && (self.response[bit_index] ^ (self.response_index & 1 != 0))
+    }
+
+    /// Env-gated edge trace for timing measurements: every GPIO bit-1 edge
+    /// with its CPU-cycle width, so LLE runs can correlate the BIOS's card
+    /// code with the firmware service entries that wrap it.
+    fn edge_trace(&self, state: bool, pulse_cycles: u64) {
+        if std::env::var_os(crate::SERVICE_TRACE_ENV_VAR).is_none() {
+            return;
+        }
+        static EDGES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let edge = EDGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if edge < 64 || edge.is_multiple_of(64) {
+            eprintln!(
+                "[card-edge] n={edge} state={state} cycles={pulse_cycles} cmd_len={} bits={}",
+                self.command.len(),
+                self.bit_position
+            );
+        }
     }
 
     fn check_command(&mut self) {

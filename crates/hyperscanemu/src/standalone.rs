@@ -33,6 +33,13 @@ pub(crate) fn run(options: PlayOptions) -> Result<()> {
         None => Emulator::new_hle(),
     };
     emulator.attach_disc(disc);
+    if let Some(path) = options.card.as_deref() {
+        let bytes =
+            std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+        let card = hyperscanemu_core::CardImage::from_bytes(&bytes)
+            .with_context(|| format!("{} is not a 120-byte card image", path.display()))?;
+        emulator.insert_card(card);
+    }
     if emulator.boot_mode() == hyperscanemu_core::BootMode::Hle {
         emulator.boot_hle()?;
     }

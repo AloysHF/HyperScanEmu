@@ -44,6 +44,10 @@ pub struct Emulator {
     state_occurrence: u64,
     state_dump_occurrence: std::sync::OnceLock<u64>,
     stack_probe: std::sync::OnceLock<bool>,
+    /// Idle-loop fast-forward tracker: consecutive steps at the same PC
+    /// without a device-register write.
+    idle_pc: u32,
+    idle_steps: u32,
     framebuffer: Vec<u32>,
     audio_samples: Vec<i16>,
     uart_output: Vec<u8>,
@@ -52,6 +56,10 @@ pub struct Emulator {
     display_width: usize,
     display_height: usize,
 }
+/// Same-PC iterations before the idle fast-forward engages; 4096 spins at
+/// six cycles each are ~0.2 ms of emulated time, far below any real work.
+const IDLE_FAST_FORWARD_STEPS: u32 = 4096;
+
 impl Emulator {
     pub fn new(firmware: Firmware) -> Self {
         Self::with_bus(Bus::new(firmware), BootMode::Firmware)
@@ -75,6 +83,8 @@ impl Emulator {
             state_dump_pc: std::sync::OnceLock::new(),
             state_dumped: false,
             state_occurrence: 0,
+            idle_pc: 0,
+            idle_steps: 0,
             state_dump_occurrence: std::sync::OnceLock::new(),
             stack_probe: std::sync::OnceLock::new(),
             framebuffer: vec![0; INITIAL_DISPLAY_WIDTH * INITIAL_DISPLAY_HEIGHT],
@@ -230,6 +240,7 @@ impl Emulator {
             self.bus.service_cd(disc)?;
         }
         self.deliver_interrupts()?;
+        self.fast_forward_idle()?;
         Ok(outcome)
     }
 
@@ -333,6 +344,31 @@ impl Emulator {
                     self.cpu.request_interrupt(source)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn fast_forward_idle(&mut self) -> Result<(), EmulatorError> {
+        // Idle-loop fast-forward: a spin parked at one PC that only reads
+        // devices makes no progress until the next peripheral event, so
+        // advancing the bus by that wait is equivalent to stepping every
+        // iteration. Any device-register write disqualifies the loop.
+        let wrote_mmio = self.bus.take_mmio_write_activity();
+        let pc = self.cpu.pc() & crate::ADDRESS_MASK;
+        if pc == self.idle_pc && !wrote_mmio {
+            self.idle_steps += 1;
+        } else {
+            self.idle_pc = pc;
+            self.idle_steps = 0;
+        }
+        if self.idle_steps >= IDLE_FAST_FORWARD_STEPS {
+            if let Some(cycles) = self.bus.cycles_until_next_event() {
+                self.bus.tick(cycles)?;
+                if let Some(disc) = &self.disc {
+                    self.bus.service_cd(disc)?;
+                }
+            }
+            self.idle_steps = 0;
         }
         Ok(())
     }

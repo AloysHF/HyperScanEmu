@@ -409,6 +409,35 @@ impl Spg290Devices {
         self.spu_voices.interrupt_pending()
     }
 
+    /// Cycles until the earliest enabled timer raises its interrupt, for
+    /// the idle-loop fast-forward. Disabled timers and unsupported modes
+    /// contribute nothing (the latter error on tick as before).
+    pub fn cycles_until_timer_event(&self) -> Option<u64> {
+        self.timers
+            .iter()
+            .filter(|timer| {
+                timer.gate_enabled
+                    && timer.control & (1 << 31) != 0
+                    && timer.control & (1 << 27) != 0
+                    && (timer.control2 >> 30) & 3 == 0
+            })
+            .map(|timer| {
+                let remaining_ticks = u64::from(u16::MAX) - u64::from(timer.counter);
+                remaining_ticks * CPU_CLOCK_HZ / timer.clock_hz
+            })
+            .min()
+    }
+
+    /// Cycles until the pending I2C transfer completes.
+    pub fn cycles_until_i2c_event(&self) -> Option<u64> {
+        self.i2c.remaining_cycles
+    }
+
+    /// Cycles until the CD drive finishes its seek.
+    pub fn cycles_until_cd_event(&self) -> Option<u64> {
+        self.cd.seek_remaining()
+    }
+
     pub fn take_pending_interrupts(&mut self) -> u64 {
         let taken = std::mem::take(&mut self.pending_interrupts);
         if self.trace_service_calls && taken & (1_u64 << TIMER_INTERRUPT_SOURCE) != 0 {

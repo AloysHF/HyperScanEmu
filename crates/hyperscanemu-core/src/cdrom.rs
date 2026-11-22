@@ -70,6 +70,9 @@ pub(crate) struct CdServo {
     current_sector: u32,
     total_sectors: u32,
     phase: u64,
+    /// CPU cycles left before the drive reaches the seek target; reads and
+    /// sector delivery stall until it elapses (hardware: 100-200 ms).
+    seek_remaining: Option<u64>,
     pending_dma: Option<CdDmaRequest>,
     noise: u32,
     command_trace: VecDeque<CdCommandTrace>,
@@ -105,6 +108,7 @@ impl Default for CdServo {
             current_sector: 0,
             total_sectors: 0,
             phase: 0,
+            seek_remaining: None,
             pending_dma: None,
             noise: 0x2905_2006,
             command_trace: VecDeque::with_capacity(COMMAND_TRACE_CAPACITY),
@@ -168,7 +172,9 @@ impl CdServo {
                 self.seek_lba = bcd_to_binary(self.seek_minute) * 60 * 75
                     + bcd_to_binary(self.seek_second) * 75
                     + bcd_to_binary(self.seek_frame);
-                self.current_sector = LEAD_IN_SECTORS + self.seek_lba.saturating_sub(150);
+                let target = LEAD_IN_SECTORS + self.seek_lba.saturating_sub(150);
+                self.seek_remaining = Some(seek_delay_cycles(target.abs_diff(self.current_sector)));
+                self.current_sector = target;
                 self.phase = 0;
             }
             0x48 => self.seek_minute = value as u8,
@@ -186,9 +192,17 @@ impl CdServo {
         Some(())
     }
 
-    pub(crate) fn tick(&mut self, cpu_cycles: u64) -> Result<(), EmulatorError> {
+    pub(crate) fn tick(&mut self, mut cpu_cycles: u64) -> Result<(), EmulatorError> {
         if self.disc_sectors.is_none() || self.speed == 0 || self.pending_dma.is_some() {
             return Ok(());
+        }
+        if let Some(remaining) = self.seek_remaining {
+            if remaining > cpu_cycles {
+                self.seek_remaining = Some(remaining - cpu_cycles);
+                return Ok(());
+            }
+            cpu_cycles -= remaining;
+            self.seek_remaining = None;
         }
         self.phase = self
             .phase
@@ -224,6 +238,11 @@ impl CdServo {
 
     pub(crate) fn frame_found(&self) -> bool {
         self.frame_found
+    }
+
+    /// Remaining seek stall, for the idle-loop fast-forward wake time.
+    pub(crate) fn seek_remaining(&self) -> Option<u64> {
+        self.seek_remaining
     }
 
     pub(crate) fn command_trace(&self) -> Vec<CdCommandTrace> {
@@ -432,6 +451,14 @@ impl CdServo {
     }
 }
 
+/// Seek latency: 100 ms base plus up to 100 ms by distance, as measured
+/// against retail load times on hardware.
+fn seek_delay_cycles(delta_sectors: u32) -> u64 {
+    const FULL_STROKE_SECTORS: u64 = 65_536;
+    let distance_ms = u64::from(delta_sectors).min(FULL_STROKE_SECTORS) * 100 / FULL_STROKE_SECTORS;
+    (100 + distance_ms) * crate::CPU_CLOCK_HZ / 1000
+}
+
 fn bcd_to_binary(value: u8) -> u32 {
     u32::from(value >> 4) * 10 + u32::from(value & 0x0f)
 }
@@ -480,7 +507,9 @@ impl CdServo {
         + 1
         + CdDmaRequest::STATE_SIZE
         + 4
-        + 2 * 4;
+        + 2 * 4
+        + 1
+        + 8;
 
     pub(crate) fn save_state(&self, writer: &mut crate::state::StateWriter) {
         writer.u32(self.system_control);
@@ -524,6 +553,8 @@ impl CdServo {
         writer.u32(self.noise);
         writer.u32(self.execution_pc);
         writer.u32(self.execution_link);
+        writer.bool(self.seek_remaining.is_some());
+        writer.u64(self.seek_remaining.unwrap_or(0));
     }
 
     pub(crate) fn load_state(
@@ -567,6 +598,9 @@ impl CdServo {
         self.noise = reader.u32()?;
         self.execution_pc = reader.u32()?;
         self.execution_link = reader.u32()?;
+        let seeking = reader.bool()?;
+        let seek_remaining = reader.u64()?;
+        self.seek_remaining = seeking.then_some(seek_remaining);
         Ok(())
     }
 }
@@ -742,9 +776,9 @@ mod tests {
         servo.write(0x6c, 2_352).unwrap();
         servo.write(0x44, 0).unwrap();
 
-        servo.tick(crate::CPU_CLOCK_HZ / 75 - 1).unwrap();
-        assert!(servo.take_dma_request().is_none());
-        servo.tick(1).unwrap();
+        // The seek (7500 sectors from the disc start) takes ~111 ms before
+        // delivery starts; one 200 ms tick spans it and delivers the sector.
+        servo.tick(crate::CPU_CLOCK_HZ / 5).unwrap();
         let request = servo.take_dma_request().unwrap();
 
         assert_eq!(request.lba, 0);
