@@ -40,6 +40,8 @@ pub struct Bus {
     /// Set by any device-register write until the emulator polls it; the
     /// idle-loop fast-forward refuses to skip write loops.
     mmio_write_activity: bool,
+    /// Last GPIO output value, for the card-line edge trace.
+    gpio_output_prev: u32,
 }
 
 impl Bus {
@@ -64,6 +66,7 @@ impl Bus {
             handoff_dram: None,
             execution_pc: 0,
             mmio_write_activity: false,
+            gpio_output_prev: 0,
         }
     }
 
@@ -73,6 +76,7 @@ impl Bus {
         self.boot_source = BootSource::ExternalRom;
         self.devices.reset();
         self.mmio_write_activity = false;
+        self.gpio_output_prev = 0;
         self.bios_trace = BiosActivity::new();
     }
 
@@ -309,6 +313,21 @@ impl Bus {
 
     fn write_mmio_u32(&mut self, address: u32, value: u32) -> Result<(), EmulatorError> {
         self.mmio_write_activity = true;
+        if self.bios_trace.service_trace() && address == 0x0820_0024 {
+            // Card reader line (GPIO bit 1): log transitions with the guest
+            // PC so LLE runs correlate card transactions with firmware code.
+            if (value ^ self.gpio_output_prev) & 2 != 0 {
+                static EDGES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let edge = EDGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if edge < 256 || edge.is_multiple_of(256) {
+                    eprintln!(
+                        "[gpio1-w] n={edge} val={value:08x} pc={:08x}",
+                        self.execution_pc
+                    );
+                }
+            }
+            self.gpio_output_prev = value;
+        }
         self.devices.write_u32(address, value)?;
         if self.devices.external_rom_selected() {
             self.boot_source = BootSource::ExternalRom;
