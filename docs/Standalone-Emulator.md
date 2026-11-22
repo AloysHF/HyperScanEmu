@@ -151,6 +151,8 @@ Optional environment variables:
 | `HYPERSCANEMU_FRAME_TRACE_INTERVAL` | Print frame state every N frames during headless runs. |
 | `HYPERSCANEMU_TRACE_SERVICE_CALLS` | Log firmware service calls, GPIO card edges, and timer raises to stderr. |
 | `HYPERSCANEMU_CPI` | Override the cycles-per-instruction estimate (default 6). Rescales how much emulated time each executed instruction costs. |
+| `HYPERSCANEMU_INPUT_SCRIPT` | Headless menu navigation: `frame:button,...` presses a controller-0 button for 20 frames from each frame (`start`, `select`, `green`, `red`, `blue`, `yellow`, `l`, `r`). |
+| `HYPERSCANEMU_WAV_OUT` | Record the drained audio stream to a stereo 44100 Hz WAV file. |
 | `HYPERSCANEMU_TRACE_CD_SUBCODE` | Include CD subcode details in the CD command trace. |
 
 ## Current compatibility

@@ -64,8 +64,13 @@ resident services natively (`resident_services.rs`):
   side effects (acknowledge, tick counter);
 - file API: open/read/close over ISO 9660 extents plus the filesystem
   status, mode and query services;
+- card reader: the RFID reader cluster (`0x810`-`0x828` — reader init,
+  power, presence, UID, block read/write) transacts against the inserted
+  card image directly, mirroring the disassembled BIOS flow;
 - helper services: frame pacing, DMA setup, memory-control unlock,
   critical sections and the OS version query;
+- a generic surface covers the remaining trampoline entries so no title
+  stops on an undecoded call;
 - boot state: the measured handoff MMIO register file, write-only timer
   gates, and the post-identification CD servo state.
 

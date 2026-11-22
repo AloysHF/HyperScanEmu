@@ -64,11 +64,21 @@ have no external side effect because no write command has yet been identified.
 
 RFID pulse widths are measured in emulated CPU cycles and converted to the
 13.56 MHz carrier clock. REQA, WUPA, RID, READ, RALL, WRITE-E and WRITE-NE are
-implemented with framing, odd parity and protocol CRC responses.
+implemented with framing, odd parity and protocol CRC responses. A card image
+loaded with `--card` is written back when the guest changed it, and the HLE
+firmware-service path can transact against the inserted card without GPIO
+pulses.
 
 The CD path currently supports the validated single MODE1 data-track layout.
-CD audio requests remain an explicit error, and generated Q-subchannel CRC bytes
-are placeholders pending a subcode conformance test.
+Seeks cost 100-200 ms depending on distance before sector delivery resumes,
+matching retail load pacing. CD audio requests remain an explicit error, and
+generated Q-subchannel CRC bytes are placeholders pending a subcode
+conformance test.
+
+The interpreter fast-forwards idle spin loops: after enough consecutive steps
+at one program counter without a device-register write, the bus advances
+directly to the next timed peripheral event (frame end, timer compare, I2C
+transfer, CD seek).
 
 The display path schedules NTSC/PAL frames from the 27 MHz pixel clock and
 converts the selected RGB565 direct framebuffer to XRGB8888. Progressive output
@@ -99,8 +109,26 @@ Implemented behavior:
 
 The DAC follows its 54 MHz hardware clock, reads unsigned PCM from the configured
 ring buffer, emits signed stereo samples and raises SPU IRQ source 63 at each
-half-buffer boundary. Hardware synthesis registers remain future work.
+half-buffer boundary.
 
 The output queue contains interleaved signed 16-bit stereo frames and is drained
-once per video frame. The 24-channel PCM/ADPCM synthesizer, envelope engine and
-beat/envelope interrupts are not implemented yet.
+once per video frame.
+
+### Hardware voice channels 0-23
+
+The SPG2xx-style synthesizer sits alongside the FIFO and mixes with it at the
+44100 Hz output rate:
+
+- 4-bit IMA ADPCM (low nibble first, end code `0xffff`), the ADPCM36 block
+  codec (16-word blocks with a shift/coefficient header, Ben 10 sound
+  effects), 8-bit and 16-bit PCM with end codes;
+- per-channel word address, loop address, phase (sample rate), pan, channel
+  volume and envelope scaling;
+- `CH_ENABLE` with SPG2xx stop-flag gating: a voice that ended naturally
+  refuses to restart until the game clears its stop flag, the busy status
+  reads from `0x0805_103c`/`0x143c`, and a natural end raises the SPU FIQ;
+- a unified output mixer applies the VolSel control (control-flag bits 7:6)
+  and the master volume (`0x0805_1004`) to the summed voice and FIFO mix,
+  with the FIFO frame held and decayed when the stream runs dry.
+
+Voice sample fetches read guest DRAM. Loop (tone) mode is not implemented.
