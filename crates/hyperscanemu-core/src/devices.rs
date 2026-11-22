@@ -1,5 +1,5 @@
 use crate::{
-    audio::{AudioDmaRequest, DacFifo},
+    audio::{AudioDmaRequest, DacFifo, SpuVoices},
     card::CardDevice,
     cdrom::{CdCommandTrace, CdDmaRequest, CdServo, CdServoState},
     uart::Uart,
@@ -66,6 +66,7 @@ const INTERRUPT_MASK_END: u32 = 0x080a_0024;
 #[derive(Debug, Clone)]
 pub struct Spg290Devices {
     audio: DacFifo,
+    spu_voices: SpuVoices,
     spu_registers: Box<[u32]>,
     cd: CdServo,
     video: VideoController,
@@ -100,6 +101,7 @@ impl Spg290Devices {
         system_config_registers[((SYSTEM_STRAP_STATUS - SYSTEM_CONFIG_START) / 4) as usize] = 3;
         Self {
             audio: DacFifo::default(),
+            spu_voices: SpuVoices::default(),
             spu_registers: vec![0; 0x1_0000 / 4].into_boxed_slice(),
             cd: CdServo::default(),
             video: VideoController::default(),
@@ -138,6 +140,9 @@ impl Spg290Devices {
             return Ok(value);
         }
         if (SPU_BASE..=SPU_END).contains(&address) && address & 3 == 0 {
+            if let Some(value) = self.spu_voices.read(address - SPU_BASE) {
+                return Ok(value);
+            }
             return Ok(self.spu_registers[((address - SPU_BASE) / 4) as usize]);
         }
         if let Some(value) = self.video.read(address) {
@@ -230,13 +235,13 @@ impl Spg290Devices {
 
     pub fn write_u32(&mut self, address: u32, value: u32) -> Result<(), EmulatorError> {
         if self.audio.write(address, value).is_some() {
-            if !self.audio.interrupt_pending() {
-                self.pending_interrupts &= !(1_u64 << SPU_INTERRUPT_SOURCE);
-            }
+            self.ack_spu_interrupt();
             return Ok(());
         }
         if (SPU_BASE..=SPU_END).contains(&address) && address & 3 == 0 {
             self.spu_registers[((address - SPU_BASE) / 4) as usize] = value;
+            self.spu_voices.write(address - SPU_BASE, value);
+            self.ack_spu_interrupt();
             return Ok(());
         }
         if self.video.write(address, value).is_some() {
@@ -378,6 +383,32 @@ impl Spg290Devices {
         Ok(())
     }
 
+    /// Clear the latched SPU interrupt unless the FIFO or a voice still
+    /// holds it. Any SPU register write acks the voice-end FIQ.
+    fn ack_spu_interrupt(&mut self) {
+        if !self.audio.interrupt_pending() && !self.spu_voices.interrupt_pending() {
+            self.pending_interrupts &= !(1_u64 << SPU_INTERRUPT_SOURCE);
+        }
+    }
+
+    /// Latch the SPU interrupt after a hardware voice ended its sample.
+    pub fn raise_spu_interrupt(&mut self) {
+        self.pending_interrupts |= 1_u64 << SPU_INTERRUPT_SOURCE;
+    }
+
+    /// Mix the hardware voices against the DAC FIFO for `cpu_cycles` of
+    /// emulated time. Voice sample data is fetched through `reader`; returns
+    /// whether a voice-end FIQ raised during this pass.
+    pub fn render_spu_voices(
+        &mut self,
+        cpu_cycles: u64,
+        reader: &mut dyn FnMut(u32) -> u16,
+    ) -> bool {
+        self.audio
+            .render_mix(cpu_cycles, &mut self.spu_voices, reader);
+        self.spu_voices.interrupt_pending()
+    }
+
     pub fn take_pending_interrupts(&mut self) -> u64 {
         let taken = std::mem::take(&mut self.pending_interrupts);
         if self.trace_service_calls && taken & (1_u64 << TIMER_INTERRUPT_SOURCE) != 0 {
@@ -483,7 +514,7 @@ impl Spg290Devices {
         if self.video.interrupt_pending() || self.gpu_software_interrupt {
             sources |= 1_u64 << PPU_INTERRUPT_SOURCE;
         }
-        if self.audio.interrupt_pending() {
+        if self.audio.interrupt_pending() || self.spu_voices.interrupt_pending() {
             sources |= 1_u64 << SPU_INTERRUPT_SOURCE;
         }
         sources
@@ -823,6 +854,7 @@ impl Timer {
 
 impl Spg290Devices {
     pub(crate) const STATE_SIZE: usize = DacFifo::STATE_SIZE
+        + SpuVoices::STATE_SIZE
         + 0x1_0000 / 4 * 4
         + CdServo::STATE_SIZE
         + VideoController::STATE_SIZE
@@ -845,6 +877,7 @@ impl Spg290Devices {
 
     pub(crate) fn save_state(&self, writer: &mut crate::state::StateWriter) {
         self.audio.save_state(writer);
+        self.spu_voices.save_state(writer);
         writer.u32_slots(&self.spu_registers, 0x1_0000 / 4);
         self.cd.save_state(writer);
         self.video.save_state(writer);
@@ -876,6 +909,7 @@ impl Spg290Devices {
         reader: &mut crate::state::StateReader,
     ) -> Result<(), EmulatorError> {
         self.audio.load_state(reader)?;
+        self.spu_voices.load_state(reader)?;
         for (value, stored) in self
             .spu_registers
             .iter_mut()

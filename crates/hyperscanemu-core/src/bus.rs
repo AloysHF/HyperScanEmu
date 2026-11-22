@@ -310,12 +310,34 @@ impl Bus {
         Ok(())
     }
 
+    /// Read a 16-bit sample word for the SPU voice mixers. Only guest DRAM is
+    /// mapped here: voice sample banks live in DRAM, and any other region reads
+    /// as zero rather than triggering MMIO side effects from the mixer.
+    fn read_dram_sample(dram: &[u8], address: u32) -> u16 {
+        let masked = address & ADDRESS_MASK;
+        if masked <= DRAM_END {
+            let index = (masked % DRAM_SIZE as u32) as usize;
+            if index + 2 <= dram.len() {
+                return u16::from_le_bytes([dram[index], dram[index + 1]]);
+            }
+        }
+        0
+    }
+
     pub fn tick(&mut self, cpu_cycles: u64) -> Result<(), EmulatorError> {
         self.devices.tick(cpu_cycles)?;
         while let Some(request) = self.devices.take_audio_dma_request() {
             let left = self.read_u16(request.left_address)?;
             let right = self.read_u16(request.right_address)?;
             self.devices.complete_audio_dma(left, right);
+        }
+        // Hardware voices fetch sample data from guest DRAM, so the mixing
+        // runs here where the memory is reachable.
+        let dram = &self.dram;
+        if self.devices.render_spu_voices(cpu_cycles, &mut |address| {
+            Self::read_dram_sample(dram, address)
+        }) {
+            self.devices.raise_spu_interrupt();
         }
         Ok(())
     }
@@ -1112,9 +1134,13 @@ mod tests {
         bus.write_u32(0x0805_1084, 0).unwrap();
         bus.write_u32(0x0805_1064, 1_223).unwrap();
         bus.write_u32(0x0805_1088, 0x4007).unwrap();
-        bus.write_u32(0x0805_1034, 0x1003).unwrap();
+        // Control flags keep bit 12 (soft channel) set and VolSel bits 7:6
+        // at 3 so the mixer passes this frame through unscaled.
+        bus.write_u32(0x0805_1034, 0x10c3).unwrap();
 
-        bus.tick(2_448).unwrap();
+        // One DAC sample period plus one output-sample stride of CPU time:
+        // the DMA fetches the frame and the 44100 Hz mixer emits it.
+        bus.tick(2_449).unwrap();
         let mut samples = Vec::new();
         bus.drain_audio_samples(&mut samples);
 
