@@ -356,6 +356,18 @@ impl ResidentServices {
                 "[svc] entry={entry:04x} ret={:08x}",
                 cpu.register(3).unwrap_or(0)
             );
+            // Card services: dump the call contract while the semantics are
+            // being measured.
+            if matches!(entry, 0x818 | 0x824 | 0x830 | 0x83c | 0x848 | 0x854) {
+                let registers = (3..8)
+                    .filter_map(|index| {
+                        cpu.register(index)
+                            .map(|value| format!("r{index}={value:08x}"))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                eprintln!("[svc-card] entry={entry:04x} {registers}");
+            }
         }
         match entry {
             entry::OS_VERSION => {

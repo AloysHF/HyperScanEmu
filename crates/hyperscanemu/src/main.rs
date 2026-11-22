@@ -119,6 +119,7 @@ fn run_headless(
         .filter(|interval| *interval != 0);
     let input_script =
         parse_input_script(std::env::var("HYPERSCANEMU_INPUT_SCRIPT").ok().as_deref());
+    let mut wav = WavRecorder::from_env();
     for frame in 1..=frames {
         if !input_script.is_empty() {
             let mut state = hyperscanemu_core::InputState::default();
@@ -132,6 +133,9 @@ fn run_headless(
         if let Err(error) = emulator.run_frame() {
             report_headless_fault(&emulator, &error);
             return Err(error.into());
+        }
+        if wav.path.is_some() {
+            wav.push(emulator.audio_samples());
         }
         if trace_interval.is_some_and(|interval| frame % interval == 0) {
             trace_headless_frame(&emulator, frame);
@@ -151,7 +155,63 @@ fn run_headless(
         println!("wrote screenshot to {}", path.display());
     }
     save_card_if_dirty(&mut emulator, card)?;
+    wav.write()?;
     Ok(())
+}
+
+/// Collect drained audio samples for `HYPERSCANEMU_WAV_OUT` recording.
+struct WavRecorder {
+    path: Option<std::path::PathBuf>,
+    samples: Vec<i16>,
+}
+
+impl WavRecorder {
+    fn from_env() -> Self {
+        Self {
+            path: std::env::var("HYPERSCANEMU_WAV_OUT")
+                .ok()
+                .map(std::path::PathBuf::from),
+            samples: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, samples: &[i16]) {
+        if self.path.is_some() {
+            self.samples.extend_from_slice(samples);
+        }
+    }
+
+    fn write(self) -> Result<()> {
+        let Some(path) = self.path else {
+            return Ok(());
+        };
+        const SAMPLE_RATE: u32 = 44_100;
+        let data_len = (self.samples.len() * 2) as u32;
+        let mut bytes = Vec::with_capacity(44 + self.samples.len() * 2);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16_u32.to_le_bytes());
+        bytes.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+        bytes.extend_from_slice(&2_u16.to_le_bytes()); // stereo
+        bytes.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+        bytes.extend_from_slice(&(SAMPLE_RATE * 4).to_le_bytes()); // byte rate
+        bytes.extend_from_slice(&4_u16.to_le_bytes()); // block align
+        bytes.extend_from_slice(&16_u16.to_le_bytes()); // bits per sample
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        for sample in &self.samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        fs::write(&path, bytes).with_context(|| format!("failed to write {}", path.display()))?;
+        println!(
+            "wrote {} audio frames to {}",
+            self.samples.len() / 2,
+            path.display()
+        );
+        Ok(())
+    }
 }
 
 /// Headless menu navigation: `HYPERSCANEMU_INPUT_SCRIPT="frame:button,..."`
