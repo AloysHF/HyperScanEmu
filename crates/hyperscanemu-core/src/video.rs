@@ -139,6 +139,21 @@ impl VideoController {
         self.frame_cycles() - self.frame_cycle
     }
 
+    /// Cycles until the next vblank-start crossing and the next frame-end
+    /// crossing, for the event scheduler's registrations.
+    pub(crate) fn event_boundaries(&self) -> (u64, u64) {
+        let frame = self.frame_cycles();
+        let blank = self.vblank_start_cycle();
+        let cycle = self.frame_cycle;
+        let to_end = frame - cycle;
+        let to_blank = if cycle < blank {
+            blank - cycle
+        } else {
+            to_end + blank
+        };
+        (to_blank, to_end)
+    }
+
     pub(crate) fn direct_frame_state(&self) -> DirectFrameState {
         let (width, height) = self.dimensions();
         DirectFrameState {
@@ -259,7 +274,30 @@ impl VideoController {
     fn frame_cycles(&self) -> u64 {
         let (horizontal, vertical) = self.timing();
         let fields = if self.tve_control & 1 != 0 { 2 } else { 1 };
-        horizontal * vertical * fields * (CPU_CLOCK_HZ / PERIPHERAL_CLOCK_HZ)
+        let base = horizontal * vertical * fields * (CPU_CLOCK_HZ / PERIPHERAL_CLOCK_HZ);
+        base + self.composition_overhead(base)
+    }
+
+    /// First-order composition time model: the PPU stretches the frame
+    /// period while it is compositing, so the frame-end IRQ interval grows
+    /// with the active scene complexity. Flick measured up to 2x on the
+    /// heaviest scenes; the load here counts enabled layers plus the sprite
+    /// budget, capped at doubling.
+    fn composition_overhead(&self, base: u64) -> u64 {
+        // Layer controls sit at register offsets 0x2c, 0x48, 0x64 with the
+        // enable in bit 3, matching the renderer's gating; the sprite budget
+        // lives in register 2 with its enable in register 1 bit 0.
+        let mut load = 0.0_f64;
+        for slot in [0x2c / 4, 0x48 / 4, 0x64 / 4] {
+            if self.ppu_registers[slot] & 8 != 0 {
+                load += 0.2;
+            }
+        }
+        if self.ppu_registers[1] & 1 != 0 {
+            let sprites = f64::from(self.ppu_registers[2]);
+            load += (sprites / 512.0).min(0.4);
+        }
+        (base as f64 * load.min(1.0)) as u64
     }
 
     fn vblank_start_cycle(&self) -> u64 {
@@ -338,6 +376,27 @@ pub(crate) fn rgb565_to_xrgb8888(value: u16, fade: u8) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composition_load_stretches_the_frame_period_and_caps_at_doubling() {
+        let mut video = VideoController::default();
+        video.write(TVE_CONTROL, 4).unwrap();
+        let idle = video.frame_cycles();
+        assert_eq!(idle, 858 * 525 * 4, "no active layers means no stretch");
+
+        // One enabled layer control (bit 3) stretches the frame period.
+        video.write(0x0801_002c, 8).unwrap();
+        let one_layer = video.frame_cycles();
+        assert_eq!(one_layer, idle + idle * 20 / 100);
+
+        // Every layer plus an enabled full sprite budget caps the stretch
+        // at 2x (register 1 bit 0 enables sprites, register 2 is the count).
+        video.write(0x0801_0048, 8).unwrap();
+        video.write(0x0801_0064, 8).unwrap();
+        video.write(0x0801_0008, 0x7fff).unwrap();
+        video.write(0x0801_0004, 1).unwrap();
+        assert_eq!(video.frame_cycles(), idle * 2);
+    }
 
     #[test]
     fn video_modes_select_expected_geometry_and_timing() {

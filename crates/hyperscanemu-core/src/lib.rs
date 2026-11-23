@@ -13,6 +13,7 @@ pub mod hle_boot;
 mod input;
 pub mod iso9660;
 pub mod resident_services;
+mod sched;
 mod state;
 mod uart;
 mod video;

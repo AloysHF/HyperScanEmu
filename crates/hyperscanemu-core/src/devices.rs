@@ -2,6 +2,7 @@ use crate::{
     audio::{AudioDmaRequest, DacFifo, SpuVoices},
     card::CardDevice,
     cdrom::{CdCommandTrace, CdDmaRequest, CdServo, CdServoState},
+    sched::{EventScheduler, SchedEvent},
     uart::Uart,
     video::{DirectFrameState, PpuRenderState, VideoController},
     CardImage, EmulatorError, InputState,
@@ -87,6 +88,9 @@ pub struct Spg290Devices {
     clock_registers: [u32; CLOCK_REGISTER_COUNT],
     pending_interrupts: u64,
     trace_service_calls: bool,
+    /// Unified event registry: devices register their next discrete event
+    /// here and the bus advance path chunks time at those boundaries.
+    scheduler: EventScheduler,
 }
 
 impl Default for Spg290Devices {
@@ -122,6 +126,7 @@ impl Spg290Devices {
             clock_registers: [0; CLOCK_REGISTER_COUNT],
             pending_interrupts: 0,
             trace_service_calls: std::env::var_os(crate::SERVICE_TRACE_ENV_VAR).is_some(),
+            scheduler: EventScheduler::default(),
         }
     }
 
@@ -409,33 +414,62 @@ impl Spg290Devices {
         self.spu_voices.interrupt_pending()
     }
 
-    /// Cycles until the earliest enabled timer raises its interrupt, for
-    /// the idle-loop fast-forward. Disabled timers and unsupported modes
-    /// contribute nothing (the latter error on tick as before).
-    pub fn cycles_until_timer_event(&self) -> Option<u64> {
-        self.timers
-            .iter()
-            .filter(|timer| {
-                timer.gate_enabled
-                    && timer.control & (1 << 31) != 0
-                    && timer.control & (1 << 27) != 0
-                    && (timer.control2 >> 30) & 3 == 0
-            })
-            .map(|timer| {
-                let remaining_ticks = u64::from(u16::MAX) - u64::from(timer.counter);
-                remaining_ticks * CPU_CLOCK_HZ / timer.clock_hz
-            })
-            .min()
+    /// Re-register every device's next discrete event in the scheduler.
+    /// Called by the bus before advancing and after any event fired, so the
+    /// registry always reflects live device state.
+    pub fn rebuild_events(&mut self) {
+        let now = self.scheduler.now();
+        self.scheduler.clear_entries();
+        let mut registrations: Vec<(u64, SchedEvent)> = Vec::with_capacity(8);
+
+        for (index, timer) in self.timers.iter().enumerate() {
+            if !timer.gate_enabled
+                || timer.control & (1 << 31) == 0
+                || timer.control & (1 << 27) == 0
+                || (timer.control2 >> 30) & 3 != 0
+            {
+                continue;
+            }
+            // One counter tick per CPU_CLOCK_HZ / clock_hz cycles; the phase
+            // holds the progress into the current interval in cycles x Hz.
+            let remaining_ticks = u64::from(u16::MAX) - u64::from(timer.counter) + 1;
+            let cycles = (remaining_ticks * CPU_CLOCK_HZ)
+                .saturating_sub(timer.phase)
+                .div_ceil(timer.clock_hz)
+                .max(1);
+            registrations.push((now + cycles, SchedEvent::Timer { index }));
+        }
+        if let Some(remaining) = self.i2c.remaining_cycles {
+            registrations.push((now + remaining.max(1), SchedEvent::I2cTransfer));
+        }
+        if let Some(remaining) = self.cd.seek_remaining() {
+            registrations.push((now + remaining.max(1), SchedEvent::CdSeek));
+        }
+        let (to_blank, to_end) = self.video.event_boundaries();
+        registrations.push((now + to_blank.max(1), SchedEvent::VblankStart));
+        registrations.push((now + to_end.max(1), SchedEvent::FrameEnd));
+
+        for (due, event) in registrations {
+            self.scheduler.schedule(due, event);
+        }
     }
 
-    /// Cycles until the pending I2C transfer completes.
-    pub fn cycles_until_i2c_event(&self) -> Option<u64> {
-        self.i2c.remaining_cycles
+    pub(crate) fn scheduler_next_due(&self) -> Option<u64> {
+        self.scheduler.next_due()
     }
 
-    /// Cycles until the CD drive finishes its seek.
-    pub fn cycles_until_cd_event(&self) -> Option<u64> {
-        self.cd.seek_remaining()
+    pub(crate) fn scheduler_now(&self) -> u64 {
+        self.scheduler.now()
+    }
+
+    pub(crate) fn advance_scheduler(&mut self, cycles: u64) {
+        self.scheduler.advance(cycles);
+    }
+
+    /// Pop the events whose due moment has passed; the owning device applied
+    /// its callback while its tick segment covered that moment.
+    pub(crate) fn pop_due_events(&mut self) -> Vec<SchedEvent> {
+        self.scheduler.pop_due()
     }
 
     pub fn take_pending_interrupts(&mut self) -> u64 {
@@ -952,6 +986,9 @@ impl Spg290Devices {
         &mut self,
         reader: &mut crate::state::StateReader,
     ) -> Result<(), EmulatorError> {
+        // The scheduler registry is transient: the next advance re-registers
+        // everything from the restored device state.
+        self.scheduler.reset();
         self.audio.load_state(reader)?;
         self.spu_voices.load_state(reader)?;
         for (value, stored) in self

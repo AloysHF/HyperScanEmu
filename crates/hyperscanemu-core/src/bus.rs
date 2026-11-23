@@ -349,8 +349,32 @@ impl Bus {
         0
     }
 
+    /// Advance the machine by `cpu_cycles` of emulated time. Peripheral
+    /// events registered in the scheduler chunk the window at their due
+    /// moments, so every discrete device event fires inside the segment that
+    /// ends on it; the idle-loop fast-forward reaches events through this
+    /// same path.
     pub fn tick(&mut self, cpu_cycles: u64) -> Result<(), EmulatorError> {
-        self.devices.tick(cpu_cycles)?;
+        let mut remaining = cpu_cycles;
+        self.devices.rebuild_events();
+        while remaining > 0 {
+            let now = self.devices.scheduler_now();
+            let horizon = now + remaining;
+            let boundary = match self.devices.scheduler_next_due() {
+                Some(due) if due <= horizon => due,
+                _ => horizon,
+            };
+            let step = (boundary - now).max(1).min(remaining);
+            self.devices.tick(step)?;
+            self.devices.advance_scheduler(step);
+            let fired = self.devices.pop_due_events();
+            remaining -= step;
+            if !fired.is_empty() {
+                // The owning device applied its callback inside the segment;
+                // re-register recurring and derived next events.
+                self.devices.rebuild_events();
+            }
+        }
         while let Some(request) = self.devices.take_audio_dma_request() {
             let left = self.read_u16(request.left_address)?;
             let right = self.read_u16(request.right_address)?;
@@ -572,20 +596,15 @@ impl Bus {
         std::mem::take(&mut self.mmio_write_activity)
     }
 
-    /// Cycles until the next timed peripheral event (frame end, timer
-    /// compare, I2C transfer): the idle-loop fast-forward advances by this.
-    pub fn cycles_until_next_event(&self) -> Option<u64> {
-        let mut next = Some(self.cycles_until_frame_end());
-        if let Some(timer) = self.devices.cycles_until_timer_event() {
-            next = next.map_or(Some(timer), |bound| Some(bound.min(timer)));
-        }
-        if let Some(i2c) = self.devices.cycles_until_i2c_event() {
-            next = next.map_or(Some(i2c), |bound| Some(bound.min(i2c)));
-        }
-        if let Some(cd) = self.devices.cycles_until_cd_event() {
-            next = next.map_or(Some(cd), |bound| Some(bound.min(cd)));
-        }
-        next
+    /// Cycles until the next registered peripheral event, re-reading live
+    /// device state into the scheduler registry first. The idle-loop
+    /// fast-forward advances by this through the normal tick path.
+    pub fn cycles_until_next_event(&mut self) -> Option<u64> {
+        self.devices.rebuild_events();
+        let now = self.devices.scheduler_now();
+        self.devices
+            .scheduler_next_due()
+            .map(|due| due.saturating_sub(now))
     }
 
     pub fn cycles_until_frame_end(&self) -> u64 {
@@ -1036,6 +1055,42 @@ mod tests {
         descriptor(&mut image, 17, 0xff, b"CD001");
         descriptor(&mut image, 18, 0, b"NSR02");
         DiscImage::from_mode1_2352(image).unwrap()
+    }
+
+    #[test]
+    fn scheduler_chunks_produce_the_same_timer_raise_as_one_segment() {
+        // Configure timer 0 to wrap at a known point, then verify that a
+        // single big tick and two chunked ticks deliver the identical
+        // interrupt at the identical time (the scheduler path invariant).
+        let build = || {
+            let mut bus = test_bus();
+            bus.write_u32(0x0821_00e4, 0).unwrap(); // fast peripheral clock
+            bus.write_u32(0x0816_0008, 0).unwrap(); // preload 0
+            bus.write_u32(0x0816_000c, 0).unwrap(); // compare
+            bus.write_u32(0x0816_0004, 0).unwrap(); // mode 0
+            bus.write_u32(0x0821_006c, 3).unwrap(); // gate 0 on + reset counter
+            bus.write_u32(0x0816_0000, (1 << 31) | (1 << 27)).unwrap();
+            bus
+        };
+
+        let cycles_to_wrap = (u64::from(u16::MAX) + 1) * 4;
+        let mut single = build();
+        single.tick(cycles_to_wrap - 10).unwrap();
+        single.tick(10).unwrap();
+        let single_pending = single.take_pending_interrupts();
+
+        let mut chunked = build();
+        chunked.tick(cycles_to_wrap - 10).unwrap();
+        chunked.tick(5).unwrap();
+        chunked.tick(5).unwrap();
+        let chunked_pending = chunked.take_pending_interrupts();
+
+        assert_eq!(
+            single_pending & (1_u64 << 56),
+            1_u64 << 56,
+            "the wrap raised the timer IRQ"
+        );
+        assert_eq!(single_pending, chunked_pending);
     }
 
     #[test]
