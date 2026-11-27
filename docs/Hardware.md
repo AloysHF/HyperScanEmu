@@ -75,14 +75,20 @@ matching retail load pacing. CD audio requests remain an explicit error, and
 generated Q-subchannel CRC bytes are placeholders pending a subcode
 conformance test.
 
-The interpreter fast-forwards idle spin loops: after enough consecutive steps
-at one program counter without a device-register write, the bus advances
-directly to the next timed peripheral event (frame end, timer compare, I2C
-transfer, CD seek).
+Peripheral events run through a unified scheduler: each device registers its
+next discrete event (timer wrap, I2C transfer completion, CD seek end, vblank
+start, frame end) in a central registry, and the bus advance path chunks
+emulated time at those registered boundaries. The idle-loop fast-forward
+shares this path: after enough consecutive steps at one program counter
+without a device-register write, the bus advances straight to the next
+registered event through the same tick code.
 
 The display path schedules NTSC/PAL frames from the 27 MHz pixel clock and
 converts the selected RGB565 direct framebuffer to XRGB8888. Progressive output
-duplicates line pairs as observed. PPU bitmap layers support line tables,
+duplicates line pairs as observed. A first-order composition model stretches
+the frame-end IRQ interval while the PPU is compositing: the period grows with
+the enabled layer count plus the sprite budget, capped at doubling (the
+interval measured on hardware for the heaviest scenes). PPU bitmap layers support line tables,
 positions, RGB565/ARGB1555 transparency, depth and blending. Character tiles use
 number tables and the character palette; sprites use their descriptor RAM,
 pattern buffer and independent palette.
