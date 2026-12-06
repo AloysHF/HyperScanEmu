@@ -513,19 +513,23 @@ pub extern "C" fn retro_unserialize(data: *const c_void, size: usize) -> bool {
             log_warn("HyperScanEmu: rejecting save state: no content is loaded");
             return false;
         };
-        let expected_size = if version == LEGACY_SAVE_STATE_FORMAT {
+        let payload = if version == LEGACY_SAVE_STATE_FORMAT {
             if emulator.boot_mode() == BootMode::Hle {
                 log_warn("HyperScanEmu: rejecting save state: version 1 lacks HLE service state");
                 return false;
             }
-            Emulator::LEGACY_LLE_STATE_SIZE
+            if payload.len() != Emulator::LEGACY_LLE_STATE_SIZE {
+                log_warn("HyperScanEmu: rejecting save state: size does not match version 1");
+                return false;
+            }
+            payload
         } else {
-            emulator.state_size()
+            let Some(payload) = payload.get(..emulator.state_size()) else {
+                log_warn("HyperScanEmu: rejecting save state: the payload is truncated");
+                return false;
+            };
+            payload
         };
-        if payload.len() != expected_size {
-            log_warn("HyperScanEmu: rejecting save state: payload size does not match the format");
-            return false;
-        }
         match emulator.deserialize(payload) {
             Ok(()) => {
                 log_info("HyperScanEmu: save state restored");
@@ -822,6 +826,11 @@ mod tests {
         ));
 
         assert!(retro_unserialize(buffer.as_ptr().cast(), buffer.len()));
+
+        let mut padded = vec![0xff; size + 64];
+        assert!(retro_serialize(padded.as_mut_ptr().cast(), padded.len()));
+        assert!(retro_unserialize(padded.as_ptr().cast(), padded.len()));
+        assert!(!retro_unserialize(padded.as_ptr().cast(), size - 1));
         lock_state().emulator = None;
     }
 
