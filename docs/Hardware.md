@@ -59,7 +59,9 @@ determinism. The current CPU cost is still a six-cycle estimate, so long-running
 timer accuracy is provisional.
 
 The controller implementation models the firmware-visible protocol rather than
-the internal controller MCU and ADC. Writes to the controller bus complete but
+the internal controller MCU and ADC. The stick reports larger axis values for
+left and up, smaller values for right and down, and `0x7f` at rest.
+Writes to the controller bus complete but
 have no external side effect because no write command has yet been identified.
 
 RFID pulse widths are measured in emulated CPU cycles and converted to the

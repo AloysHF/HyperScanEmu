@@ -371,16 +371,16 @@ impl Bus {
         while remaining > 0 {
             let now = self.devices.scheduler_now();
             let horizon = now + remaining;
-            let boundary = match self.devices.scheduler_next_due() {
-                Some(due) if due <= horizon => due,
-                _ => horizon,
-            };
-            let step = (boundary - now).max(1).min(remaining);
+            let event = self
+                .devices
+                .scheduler_next_due()
+                .filter(|&due| due <= horizon);
+            let step = (event.unwrap_or(horizon) - now).max(1);
             self.devices.tick(step)?;
             self.devices.advance_scheduler(step);
-            let fired = self.devices.pop_due_events();
             remaining -= step;
-            if !fired.is_empty() {
+            if event.is_some() {
+                let fired = self.devices.pop_due_events();
                 if fired.contains(&crate::sched::SchedEvent::FrameEnd) {
                     self.frame_sequence = self.frame_sequence.wrapping_add(1);
                 }

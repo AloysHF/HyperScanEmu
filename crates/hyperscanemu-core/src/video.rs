@@ -55,11 +55,13 @@ pub(crate) struct VideoController {
     buffer_start: [u32; 3],
     buffer_control: u8,
     frame_cycle: u64,
+    frame_cycles: u64,
+    vblank_start_cycle: u64,
 }
 
 impl Default for VideoController {
     fn default() -> Self {
-        Self {
+        let mut video = Self {
             ppu_registers: [0; 64],
             ppu_memory: vec![0; 0x5_000].into_boxed_slice(),
             irq_control: 0,
@@ -70,7 +72,11 @@ impl Default for VideoController {
             buffer_start: [0; 3],
             buffer_control: 3,
             frame_cycle: 0,
-        }
+            frame_cycles: 0,
+            vblank_start_cycle: 0,
+        };
+        video.update_timing();
+        video
     }
 }
 
@@ -95,7 +101,10 @@ impl VideoController {
     pub(crate) fn write(&mut self, address: u32, value: u32) -> Option<()> {
         match address {
             PPU_BASE..=PPU_END => return self.write_ppu(address - PPU_BASE, value),
-            TVE_CONTROL => self.tve_control = value,
+            TVE_CONTROL => {
+                self.tve_control = value;
+                self.update_timing();
+            }
             TVE_FADE => self.fade = value as u8,
             TV_BUFFER_START..=0x0807_000b => {
                 self.buffer_start[((address - TV_BUFFER_START) / 4) as usize] = value;
@@ -112,17 +121,15 @@ impl VideoController {
     pub(crate) fn tick(&mut self, mut cycles: u64) -> bool {
         let mut raised = false;
         while cycles > 0 {
-            let frame_cycles = self.frame_cycles();
-            let consumed = cycles.min(frame_cycles.saturating_sub(self.frame_cycle).max(1));
+            let consumed = cycles.min(self.cycles_until_frame_end());
             let next = self.frame_cycle.saturating_add(consumed);
-            let blank_start = self.vblank_start_cycle();
-            if self.frame_cycle < blank_start && next >= blank_start {
+            if self.frame_cycle < self.vblank_start_cycle && next >= self.vblank_start_cycle {
                 self.irq_status |= 1;
                 raised |= self.irq_control & 1 != 0;
             }
             self.frame_cycle = next;
             cycles -= consumed;
-            if self.frame_cycle >= frame_cycles {
+            if self.frame_cycle >= self.frame_cycles {
                 self.irq_status |= 2;
                 raised |= self.irq_control & 2 != 0;
                 self.frame_cycle = 0;
@@ -136,13 +143,13 @@ impl VideoController {
     }
 
     pub(crate) fn cycles_until_frame_end(&self) -> u64 {
-        self.frame_cycles().saturating_sub(self.frame_cycle).max(1)
+        self.frame_cycles.saturating_sub(self.frame_cycle).max(1)
     }
 
     /// Cycles until the next vblank-start crossing and the next frame-end
     /// crossing, for the event scheduler's registrations.
     pub(crate) fn event_boundaries(&self) -> (u64, u64) {
-        let blank = self.vblank_start_cycle();
+        let blank = self.vblank_start_cycle;
         let cycle = self.frame_cycle;
         let to_end = self.cycles_until_frame_end();
         let to_blank = if cycle < blank && blank - cycle < to_end {
@@ -204,6 +211,7 @@ impl VideoController {
         }
         self.buffer_control = reader.u8()?;
         self.frame_cycle = reader.u64()?;
+        self.update_timing();
         Ok(())
     }
 
@@ -270,11 +278,15 @@ impl VideoController {
         }
     }
 
-    fn frame_cycles(&self) -> u64 {
+    // Derive the event boundaries from register writes instead of recalculating
+    // the same mode and layer cost on every CPU step.
+    fn update_timing(&mut self) {
         let (horizontal, vertical) = self.timing();
         let fields = if self.tve_control & 1 != 0 { 2 } else { 1 };
-        let base = horizontal * vertical * fields * (CPU_CLOCK_HZ / PERIPHERAL_CLOCK_HZ);
-        base + self.composition_overhead(base)
+        let line_cycles = horizontal * (CPU_CLOCK_HZ / PERIPHERAL_CLOCK_HZ);
+        let base = line_cycles * vertical * fields;
+        self.frame_cycles = base + self.composition_overhead(base);
+        self.vblank_start_cycle = line_cycles * self.dimensions().1 as u64;
     }
 
     /// First-order composition time model: the PPU stretches the frame
@@ -297,12 +309,6 @@ impl VideoController {
             0
         };
         base * (layers * 512 + sprite_load) / LOAD_SCALE
-    }
-
-    fn vblank_start_cycle(&self) -> u64 {
-        let (horizontal, _) = self.timing();
-        let (_, height) = self.dimensions();
-        horizontal * height as u64 * (CPU_CLOCK_HZ / PERIPHERAL_CLOCK_HZ)
     }
 
     fn read_ppu(&self, offset: u32) -> Option<u32> {
@@ -337,6 +343,9 @@ impl VideoController {
             0x84 => self.irq_status &= !value,
             0x00..=0xff if offset.is_multiple_of(4) => {
                 self.ppu_registers[(offset / 4) as usize] = value;
+                if matches!(offset, 0x04 | 0x08 | 0x2c | 0x48 | 0x64) {
+                    self.update_timing();
+                }
             }
             _ if ppu_memory_offset(offset).is_some() => {
                 let index = ppu_memory_offset(offset).unwrap();
@@ -380,12 +389,12 @@ mod tests {
     fn composition_load_stretches_the_frame_period_and_caps_at_doubling() {
         let mut video = VideoController::default();
         video.write(TVE_CONTROL, 4).unwrap();
-        let idle = video.frame_cycles();
+        let idle = video.frame_cycles;
         assert_eq!(idle, 858 * 525 * 4, "no active layers means no stretch");
 
         // One enabled layer control (bit 3) stretches the frame period.
         video.write(0x0801_002c, 8).unwrap();
-        let one_layer = video.frame_cycles();
+        let one_layer = video.frame_cycles;
         assert_eq!(one_layer, idle + idle * 20 / 100);
 
         // Every layer plus an enabled full sprite budget caps the stretch
@@ -394,7 +403,7 @@ mod tests {
         video.write(0x0801_0064, 8).unwrap();
         video.write(0x0801_0008, 0x7fff).unwrap();
         video.write(0x0801_0004, 1).unwrap();
-        assert_eq!(video.frame_cycles(), idle * 2);
+        assert_eq!(video.frame_cycles, idle * 2);
     }
 
     #[test]
@@ -415,7 +424,7 @@ mod tests {
             ),
             (640, 480)
         );
-        assert_eq!(video.frame_cycles(), 858 * 525 * 4);
+        assert_eq!(video.frame_cycles, 858 * 525 * 4);
         video.write(TVE_CONTROL, 0x0b).unwrap();
         assert_eq!(
             (
@@ -424,7 +433,28 @@ mod tests {
             ),
             (640, 240)
         );
-        assert_eq!(video.frame_cycles(), 864 * 625 * 2 * 4);
+        assert_eq!(video.frame_cycles, 864 * 625 * 2 * 4);
+    }
+
+    #[test]
+    fn restored_video_rebuilds_timing_from_its_registers() {
+        let mut video = VideoController::default();
+        video.write(TVE_CONTROL, 7).unwrap();
+        video.write(PPU_BASE + 0x2c, 8).unwrap();
+        video.tick(1234);
+
+        let mut writer = crate::state::StateWriter::with_capacity(VideoController::STATE_SIZE);
+        video.save_state(&mut writer);
+        let state = writer.into_bytes();
+        let mut restored = VideoController::default();
+        restored
+            .load_state(&mut crate::state::StateReader::new(&state))
+            .unwrap();
+
+        let (blank, frame_end) = restored.event_boundaries();
+        assert_eq!(blank, 864 * 480 * 4 - 1234);
+        let base = 864 * 625 * 2 * 4;
+        assert_eq!(frame_end, base + base / 5 - 1234);
     }
 
     #[test]
@@ -445,7 +475,7 @@ mod tests {
     fn vblank_status_and_acknowledge_are_cycle_driven() {
         let mut video = VideoController::default();
         video.write(PPU_BASE + 0x80, 3).unwrap();
-        let blank_start = video.vblank_start_cycle();
+        let blank_start = video.vblank_start_cycle;
         assert!(!video.tick(blank_start - 1));
         assert!(video.tick(1));
         assert_eq!(video.read(PPU_BASE + 0x84).unwrap(), 1);

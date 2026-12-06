@@ -17,15 +17,18 @@ Update later with **Online Updater → Update Installed Cores**.
 ### Manual installation
 
 1. Download `hyperscan-emu-android-libretro.tar.gz` from the
-   [Releases](https://github.com/AloysHF/HyperScanEmu/releases) page. It contains
-   per-ABI `hyperscanemu_libretro_android.so` files for `arm64-v8a`,
-   `armeabi-v7a`, `x86`, and `x86_64`.
-2. Copy the `.so` that matches your device ABI (usually `arm64-v8a`) into
-   RetroArch's `cores/` directory (often
-   `/storage/emulated/0/RetroArch/cores/`).
-3. Copy `hyperscanemu_libretro.info` into RetroArch's `info/` directory.
-4. Load the core, then **Load Content** with a BIN, single-track CUE, or ZIP
-   disc package.
+   [nightly builds](https://github.com/AloysHF/HyperScanEmu/releases/tag/nightly-build).
+   It contains builds for `arm64-v8a`, `armeabi-v7a`, `x86`, and `x86_64`.
+2. Extract the `hyperscanemu_libretro_android.so` for your device ABI
+   (usually `arm64-v8a`) into the Downloads directory configured in
+   RetroArch under **Settings → Directory → Downloads**.
+3. Open **Main Menu → Load Core → Install or Restore a Core** and select
+   the extracted library. RetroArch installs it in its core directory.
+4. Choose the installed core in **Load Core**. Open a BIN, single-track CUE,
+   or ZIP through **Load Content**. For a CUE/BIN ZIP, select **Load Archive**.
+
+Current builds start through HLE without BIOS files. RetroArch needs storage
+access to read disc images.
 
 ## Build the Android core locally
 
@@ -66,7 +69,8 @@ Rules the core follows for any Android host:
 
 ## Notes
 
-- Retail gameplay is not yet validated on Android.
+- RetroArch 1.22.2 on an Android 15 x86_64 emulator loaded the retail
+  Spider-Man ZIP and rendered its startup animation without BIOS files.
 - Card image selection and atomic card saving remain frontend responsibilities.
 - Headless diagnostics (`--inspect`, `--trace`, headless frame runs) are desktop
   standalone features and are not part of the Android core.
