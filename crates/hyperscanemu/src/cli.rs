@@ -16,9 +16,20 @@ pub(crate) struct Cli {
     /// Path to game media (BIN, CUE, or ZIP)
     pub(crate) media: Option<PathBuf>,
 
-    /// Root that contains the hyperscanemu/ firmware folder
+    /// Root containing the firmware folder for --trace or --lle-boot
     #[arg(long, value_name = "DIR", default_value = "system")]
     pub(crate) system_dir: PathBuf,
+
+    /// Run the original firmware for diagnostic comparison
+    #[arg(long, conflicts_with = "hle_boot")]
+    pub(crate) lle_boot: bool,
+
+    #[arg(long, hide = true)]
+    hle_boot: bool,
+
+    /// Path to a 120-byte RFID card image to insert at boot
+    #[arg(long, value_name = "PATH")]
+    pub(crate) card: Option<PathBuf>,
 
     /// Initial integer window scale
     #[arg(short, long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=8))]
@@ -66,6 +77,8 @@ pub(crate) struct Cli {
 pub(crate) struct PlayOptions {
     pub(crate) system_dir: PathBuf,
     pub(crate) media: PathBuf,
+    pub(crate) lle_boot: bool,
+    pub(crate) card: Option<PathBuf>,
     pub(crate) scale: u32,
     pub(crate) fullscreen: bool,
     pub(crate) volume: u16,
@@ -155,6 +168,21 @@ mod tests {
         .unwrap();
         assert_eq!(shot.screenshot.as_deref(), Some(Path::new("startup.png")));
         assert_eq!(shot.screenshot_frames, 1800);
+    }
+
+    #[test]
+    fn hle_is_default_and_lle_requires_opt_in() {
+        let cli = Cli::try_parse_from(["hyperscanemu", "game.zip", "--hle-boot"]).unwrap();
+        assert!(cli.hle_boot);
+        assert_eq!(cli.system_dir, PathBuf::from("system"));
+
+        let cli = Cli::try_parse_from(["hyperscanemu", "game.zip"]).unwrap();
+        assert!(!cli.lle_boot);
+        let cli = Cli::try_parse_from(["hyperscanemu", "game.zip", "--lle-boot"]).unwrap();
+        assert!(cli.lle_boot);
+        assert!(
+            Cli::try_parse_from(["hyperscanemu", "game.zip", "--lle-boot", "--hle-boot",]).is_err()
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use crate::EmulatorError;
@@ -16,7 +17,7 @@ pub const BIOS_ROM_NAME: &str = "hyperscan.bin";
 /// Why the fixed firmware set could not be loaded.
 #[derive(Debug)]
 pub enum FirmwareLoadError {
-    /// `<system>/hyperscanemu` does not exist or is not a directory.
+    /// `<system>/hyperscanemu` does not exist.
     DirectoryNotFound(PathBuf),
     /// The folder exists but does not contain every required file.
     MissingFiles {
@@ -73,11 +74,26 @@ impl From<EmulatorError> for FirmwareLoadError {
 /// Directory entries are compared instead of opening `dir/name` directly
 /// because Windows would match names that differ only in case.
 pub fn exact_child(dir: &Path, name: &str) -> Option<PathBuf> {
-    std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .find(|entry| entry.file_name().to_str() == Some(name))
-        .map(|entry| entry.path())
+    find_exact_child(dir, name).ok().flatten()
+}
+
+fn find_exact_child(dir: &Path, name: &str) -> Result<Option<PathBuf>, FirmwareLoadError> {
+    let io_error = |source| FirmwareLoadError::Io {
+        path: dir.to_owned(),
+        source,
+    };
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error(error)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(io_error)?;
+        if entry.file_name() == name {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
 }
 
 /// Fixed firmware folder below the frontend system directory.
@@ -87,38 +103,39 @@ pub fn firmware_directory(system_dir: &Path) -> Option<PathBuf> {
 
 /// Load `hyperscanemu/spg290.bin` and `hyperscanemu/hyperscan.bin`.
 pub fn load(system_dir: &Path) -> Result<Firmware, FirmwareLoadError> {
-    let directory = firmware_directory(system_dir)
+    let directory = find_exact_child(system_dir, FIRMWARE_DIR)?
         .ok_or_else(|| FirmwareLoadError::DirectoryNotFound(system_dir.join(FIRMWARE_DIR)))?;
 
-    let mut missing = Vec::new();
-    let mut path_of = |name: &'static str| -> Option<PathBuf> {
-        match exact_child(&directory, name).filter(|path| path.is_file()) {
-            Some(path) => Some(path),
-            None => {
-                missing.push(name);
-                None
-            }
-        }
+    let internal_path = find_exact_child(&directory, INTERNAL_ROM_NAME)?;
+    let bios_path = find_exact_child(&directory, BIOS_ROM_NAME)?;
+    let (Some(internal_path), Some(bios_path)) = (&internal_path, &bios_path) else {
+        let names = [
+            (INTERNAL_ROM_NAME, internal_path),
+            (BIOS_ROM_NAME, bios_path),
+        ]
+        .into_iter()
+        .filter_map(|(name, path)| path.is_none().then_some(name))
+        .collect();
+        return Err(FirmwareLoadError::MissingFiles { directory, names });
     };
-    let internal_path = path_of(INTERNAL_ROM_NAME);
-    let bios_path = path_of(BIOS_ROM_NAME);
-    if !missing.is_empty() {
-        return Err(FirmwareLoadError::MissingFiles {
-            directory,
-            names: missing,
-        });
-    }
 
-    let internal = read(&internal_path.expect("checked above"))?;
-    let bios = read(&bios_path.expect("checked above"))?;
+    let internal = read(internal_path)?;
+    let bios = read(bios_path)?;
     Ok(Firmware::from_parts(&internal, &bios)?)
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, FirmwareLoadError> {
-    std::fs::read(path).map_err(|source| FirmwareLoadError::Io {
+    let io_error = |source| FirmwareLoadError::Io {
         path: path.to_path_buf(),
         source,
-    })
+    };
+    if !std::fs::metadata(path).map_err(io_error)?.is_file() {
+        return Err(io_error(io::Error::new(
+            ErrorKind::InvalidInput,
+            "expected a regular firmware file",
+        )));
+    }
+    std::fs::read(path).map_err(io_error)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -313,5 +330,31 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains(INTERNAL_ROM_NAME), "{message}");
         assert!(message.contains(BIOS_ROM_NAME), "{message}");
+    }
+
+    #[test]
+    fn reports_partial_invalid_and_non_file_firmware_sets() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join(FIRMWARE_DIR);
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join(INTERNAL_ROM_NAME), [0]).unwrap();
+        assert!(matches!(
+            load(root.path()),
+            Err(FirmwareLoadError::MissingFiles { names, .. }) if names == [BIOS_ROM_NAME]
+        ));
+        std::fs::write(directory.join(BIOS_ROM_NAME), [0]).unwrap();
+        assert!(matches!(
+            load(root.path()),
+            Err(FirmwareLoadError::Invalid(
+                EmulatorError::InvalidFirmwareSize { .. }
+            ))
+        ));
+
+        std::fs::remove_file(directory.join(INTERNAL_ROM_NAME)).unwrap();
+        std::fs::create_dir(directory.join(INTERNAL_ROM_NAME)).unwrap();
+        assert!(matches!(
+            load(root.path()),
+            Err(FirmwareLoadError::Io { path, .. }) if path == directory.join(INTERNAL_ROM_NAME)
+        ));
     }
 }

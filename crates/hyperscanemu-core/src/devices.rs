@@ -1,7 +1,8 @@
 use crate::{
-    audio::{AudioDmaRequest, DacFifo},
+    audio::{spu_voice_reg, AudioDmaRequest, DacFifo, SpuVoices},
     card::CardDevice,
     cdrom::{CdCommandTrace, CdDmaRequest, CdServo, CdServoState},
+    sched::{EventScheduler, SchedEvent},
     uart::Uart,
     video::{DirectFrameState, PpuRenderState, VideoController},
     CardImage, EmulatorError, InputState,
@@ -21,6 +22,9 @@ const SPU_BASE: u32 = 0x0805_0000;
 const SPU_END: u32 = 0x0805_ffff;
 const I2C_BASE: u32 = 0x0813_0000;
 const I2C_END: u32 = 0x0813_ffff;
+const SD_BASE: u32 = 0x0818_0000;
+const USB_BASE: u32 = 0x081b_0000;
+const SD_STATUS_TIMEOUT: u32 = 1 << 10;
 const C3_STUB_START: u32 = 0x0824_0000;
 const C3_STUB_END: u32 = 0x0824_ffff;
 const TIMER_BASE: u32 = 0x0816_0000;
@@ -63,6 +67,7 @@ const INTERRUPT_MASK_END: u32 = 0x080a_0024;
 #[derive(Debug, Clone)]
 pub struct Spg290Devices {
     audio: DacFifo,
+    spu_voices: SpuVoices,
     spu_registers: Box<[u32]>,
     cd: CdServo,
     video: VideoController,
@@ -82,6 +87,10 @@ pub struct Spg290Devices {
     timer_clock_select: u32,
     clock_registers: [u32; CLOCK_REGISTER_COUNT],
     pending_interrupts: u64,
+    trace_service_calls: bool,
+    /// Unified event registry: devices register their next discrete event
+    /// here and the bus advance path chunks time at those boundaries.
+    scheduler: EventScheduler,
 }
 
 impl Default for Spg290Devices {
@@ -96,6 +105,7 @@ impl Spg290Devices {
         system_config_registers[((SYSTEM_STRAP_STATUS - SYSTEM_CONFIG_START) / 4) as usize] = 3;
         Self {
             audio: DacFifo::default(),
+            spu_voices: SpuVoices::default(),
             spu_registers: vec![0; 0x1_0000 / 4].into_boxed_slice(),
             cd: CdServo::default(),
             video: VideoController::default(),
@@ -115,6 +125,8 @@ impl Spg290Devices {
             timer_clock_select: 0,
             clock_registers: [0; CLOCK_REGISTER_COUNT],
             pending_interrupts: 0,
+            trace_service_calls: std::env::var_os(crate::SERVICE_TRACE_ENV_VAR).is_some(),
+            scheduler: EventScheduler::default(),
         }
     }
 
@@ -133,10 +145,29 @@ impl Spg290Devices {
             return Ok(value);
         }
         if (SPU_BASE..=SPU_END).contains(&address) && address & 3 == 0 {
-            return Ok(self.spu_registers[((address - SPU_BASE) / 4) as usize]);
+            let offset = address - SPU_BASE;
+            return Ok(self
+                .spu_voices
+                .read(offset)
+                .unwrap_or_else(|| self.spu_registers[(offset / 4) as usize]));
         }
         if let Some(value) = self.video.read(address) {
             return Ok(value);
+        }
+        if (SD_BASE..SD_BASE + 0x100).contains(&address) && address & 3 == 0 {
+            // SD-card controller: the retail titles probe it for a memory
+            // card. No card is modeled, so the status register reports a
+            // command timeout and every other register reads back as zero.
+            return Ok(if address == SD_BASE + 0x14 {
+                SD_STATUS_TIMEOUT
+            } else {
+                0
+            });
+        }
+        if (USB_BASE..USB_BASE + 0x100).contains(&address) && address & 3 == 0 {
+            // USB-device controller: probed by some titles; no peripheral
+            // is modeled, reads return zero.
+            return Ok(0);
         }
         if (CD_BASE..=CD_END).contains(&address) {
             return self
@@ -208,21 +239,56 @@ impl Spg290Devices {
         Err(unknown_mmio("read", address))
     }
 
+    pub(crate) fn subword_write_value(
+        &self,
+        address: u32,
+        lane_mask: u32,
+        value: u32,
+    ) -> Result<u32, EmulatorError> {
+        // Writing zero to an untouched FIQ status lane preserves its bits.
+        match address.wrapping_sub(SPU_BASE) {
+            spu_voice_reg::FIQ_STATUS | spu_voice_reg::FIQ_STATUS_HI => Ok(value),
+            _ => Ok((self.read_u32(address)? & !lane_mask) | value),
+        }
+    }
+
     pub fn write_u32(&mut self, address: u32, value: u32) -> Result<(), EmulatorError> {
         if self.audio.write(address, value).is_some() {
-            if !self.audio.interrupt_pending() {
-                self.pending_interrupts &= !(1_u64 << SPU_INTERRUPT_SOURCE);
-            }
+            self.ack_spu_interrupt();
             return Ok(());
         }
         if (SPU_BASE..=SPU_END).contains(&address) && address & 3 == 0 {
-            self.spu_registers[((address - SPU_BASE) / 4) as usize] = value;
+            let offset = address - SPU_BASE;
+            let register = &mut self.spu_registers[(offset / 4) as usize];
+            *register = match offset {
+                spu_voice_reg::FIQ_ENABLE => value & 0xffff,
+                spu_voice_reg::FIQ_ENABLE_HI => value & 0xff,
+                spu_voice_reg::FIQ_STATUS | spu_voice_reg::FIQ_STATUS_HI => *register & !value,
+                _ => value,
+            };
+            self.spu_voices.write(offset, value);
+            if matches!(
+                offset,
+                spu_voice_reg::FIQ_ENABLE | spu_voice_reg::FIQ_ENABLE_HI
+            ) && self.voice_fiq_pending()
+            {
+                self.raise_spu_interrupt();
+            }
+            self.ack_spu_interrupt();
             return Ok(());
         }
         if self.video.write(address, value).is_some() {
             if !self.video.interrupt_pending() {
                 self.pending_interrupts &= !(1_u64 << PPU_INTERRUPT_SOURCE);
             }
+            return Ok(());
+        }
+        if (SD_BASE..SD_BASE + 0x100).contains(&address) && address & 3 == 0 {
+            // SD-card controller probes: accept the writes; no card responds.
+            return Ok(());
+        }
+        if (USB_BASE..USB_BASE + 0x100).contains(&address) && address & 3 == 0 {
+            // USB-device controller: accept the writes; no peripheral.
             return Ok(());
         }
         if (CD_BASE..=CD_END).contains(&address) {
@@ -289,7 +355,7 @@ impl Spg290Devices {
             self.timers[timer]
                 .write(offset, value)
                 .ok_or(unknown_mmio("write", address))?;
-            if !self.timers[timer].interrupt_pending() {
+            if !self.timers.iter().any(Timer::interrupt_pending) {
                 self.pending_interrupts &= !(1_u64 << TIMER_INTERRUPT_SOURCE);
             }
             return Ok(());
@@ -336,22 +402,142 @@ impl Spg290Devices {
         }
         for timer in &mut self.timers {
             if timer.tick(cpu_cycles)? {
+                if self.trace_service_calls {
+                    static TIMER_RAISES: std::sync::atomic::AtomicU32 =
+                        std::sync::atomic::AtomicU32::new(0);
+                    let n = TIMER_RAISES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n.is_multiple_of(50) {
+                        eprintln!("[timer-raise] n={n}");
+                    }
+                }
                 self.pending_interrupts |= 1_u64 << TIMER_INTERRUPT_SOURCE;
             }
         }
         Ok(())
     }
 
+    fn voice_fiq_pending(&self) -> bool {
+        use spu_voice_reg::{FIQ_ENABLE, FIQ_ENABLE_HI, FIQ_STATUS, FIQ_STATUS_HI};
+        let reg = |offset| self.spu_registers[(offset / 4) as usize];
+        reg(FIQ_ENABLE) & reg(FIQ_STATUS) != 0 || reg(FIQ_ENABLE_HI) & reg(FIQ_STATUS_HI) != 0
+    }
+
+    /// Clear the latched SPU interrupt when both sources release it.
+    fn ack_spu_interrupt(&mut self) {
+        if !self.audio.interrupt_pending() && !self.voice_fiq_pending() {
+            self.pending_interrupts &= !(1_u64 << SPU_INTERRUPT_SOURCE);
+        }
+    }
+
+    /// Latch the SPU interrupt after an enabled voice advances its sample clock.
+    pub fn raise_spu_interrupt(&mut self) {
+        self.pending_interrupts |= 1_u64 << SPU_INTERRUPT_SOURCE;
+    }
+
+    /// Mix the hardware voices against the DAC FIFO for `cpu_cycles` of
+    /// emulated time. Voice sample data is fetched through `reader`; returns
+    /// whether an enabled voice raised a sample-clock FIQ during this pass.
+    pub fn render_spu_voices(
+        &mut self,
+        cpu_cycles: u64,
+        reader: &mut dyn FnMut(u32) -> u16,
+    ) -> bool {
+        let sample_clocks = self
+            .audio
+            .render_mix(cpu_cycles, &mut self.spu_voices, reader);
+        if sample_clocks == 0 {
+            return false;
+        }
+        use spu_voice_reg::{FIQ_ENABLE, FIQ_ENABLE_HI, FIQ_STATUS, FIQ_STATUS_HI};
+        let low = sample_clocks & 0xffff;
+        let high = sample_clocks >> 16;
+        self.spu_registers[(FIQ_STATUS / 4) as usize] |= low;
+        self.spu_registers[(FIQ_STATUS_HI / 4) as usize] |= high;
+        low & self.spu_registers[(FIQ_ENABLE / 4) as usize] != 0
+            || high & self.spu_registers[(FIQ_ENABLE_HI / 4) as usize] != 0
+    }
+
+    /// Re-register every device's next discrete event in the scheduler.
+    /// Called after device configuration changes and after a scheduled event.
+    pub fn rebuild_events(&mut self) {
+        let now = self.scheduler.now();
+        self.scheduler.clear_entries();
+        for (index, timer) in self.timers.iter().enumerate() {
+            if !timer.gate_enabled
+                || timer.control & (1 << 31) == 0
+                || timer.control & (1 << 27) == 0
+                || (timer.control2 >> 30) & 3 != 0
+            {
+                continue;
+            }
+            // One counter tick per CPU_CLOCK_HZ / clock_hz cycles; the phase
+            // holds the progress into the current interval in cycles x Hz.
+            let remaining_ticks = u64::from(u16::MAX) - u64::from(timer.counter) + 1;
+            let cycles = (remaining_ticks * CPU_CLOCK_HZ)
+                .saturating_sub(timer.phase)
+                .div_ceil(timer.clock_hz)
+                .max(1);
+            self.scheduler
+                .schedule(now + cycles, SchedEvent::Timer { index });
+        }
+        if let Some(remaining) = self.i2c.remaining_cycles {
+            self.scheduler
+                .schedule(now + remaining.max(1), SchedEvent::I2cTransfer);
+        }
+        if let Some(remaining) = self.cd.seek_remaining() {
+            self.scheduler
+                .schedule(now + remaining.max(1), SchedEvent::CdSeek);
+        }
+        let (to_blank, to_end) = self.video.event_boundaries();
+        self.scheduler
+            .schedule(now + to_blank, SchedEvent::VblankStart);
+        self.scheduler.schedule(now + to_end, SchedEvent::FrameEnd);
+    }
+
+    pub(crate) fn scheduler_next_due(&self) -> Option<u64> {
+        self.scheduler.next_due()
+    }
+
+    pub(crate) fn scheduler_now(&self) -> u64 {
+        self.scheduler.now()
+    }
+
+    pub(crate) fn advance_scheduler(&mut self, cycles: u64) {
+        self.scheduler.advance(cycles);
+    }
+
+    /// Pop the events whose due moment has passed; the owning device applied
+    /// its callback while its tick segment covered that moment.
+    pub(crate) fn pop_due_events(&mut self) -> Vec<SchedEvent> {
+        self.scheduler.pop_due()
+    }
+
     pub fn take_pending_interrupts(&mut self) -> u64 {
-        std::mem::take(&mut self.pending_interrupts)
+        let taken = std::mem::take(&mut self.pending_interrupts);
+        if self.trace_service_calls && taken & (1_u64 << TIMER_INTERRUPT_SOURCE) != 0 {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 5 || n.is_multiple_of(200) {
+                eprintln!("[take56] n={n} taken={taken:016x}");
+            }
+        }
+        taken
     }
 
     pub fn set_input(&mut self, input: InputState) {
         self.i2c.set_input(input);
     }
 
+    pub(crate) fn input(&self) -> InputState {
+        self.i2c.input
+    }
+
     pub fn insert_card(&mut self, card: CardImage) -> Option<CardImage> {
         self.card.insert(card)
+    }
+
+    pub(crate) fn card(&self) -> Option<&CardImage> {
+        self.card.image()
     }
 
     pub fn eject_card(&mut self) -> Option<CardImage> {
@@ -360,6 +546,16 @@ impl Spg290Devices {
 
     pub fn set_disc(&mut self, sector_count: Option<u32>) {
         self.cd.set_disc(sector_count);
+    }
+
+    /// Overwrite the CD servo state (HLE boot initialization).
+    pub fn set_cd_servo_state(&mut self, state: crate::CdServoState) {
+        self.cd.set_servo_state(state);
+    }
+
+    pub(crate) fn initialize_cd_handoff(&mut self, program_lba: u32, program_sectors: u32) {
+        self.cd
+            .initialize_game_handoff(program_lba, program_sectors);
     }
 
     pub(crate) fn cd_command_trace(&self) -> Vec<CdCommandTrace> {
@@ -400,6 +596,21 @@ impl Spg290Devices {
         self.video.cycles_until_frame_end()
     }
 
+    /// Whether a card image is inserted.
+    pub(crate) fn card_inserted(&self) -> bool {
+        self.card.has_card()
+    }
+
+    /// Reset the card protocol state (reader power-on reinitialization).
+    pub(crate) fn reset_card_protocol(&mut self) {
+        self.card.reset();
+    }
+
+    /// Run one card protocol transaction without GPIO bit-banging.
+    pub(crate) fn card_transact(&mut self, command: &[u8]) -> Vec<u8> {
+        self.card.direct_transact(command)
+    }
+
     pub(crate) fn take_audio_dma_request(&mut self) -> Option<AudioDmaRequest> {
         self.audio.take_dma_request()
     }
@@ -420,7 +631,7 @@ impl Spg290Devices {
         self.cd.disc_sector_count()
     }
 
-    fn active_interrupts(&self) -> u64 {
+    pub(crate) fn active_interrupts(&self) -> u64 {
         let mut sources = 0;
         if self.i2c.interrupt_pending() {
             sources |= 1_u64 << I2C_INTERRUPT_SOURCE;
@@ -434,7 +645,7 @@ impl Spg290Devices {
         if self.video.interrupt_pending() || self.gpu_software_interrupt {
             sources |= 1_u64 << PPU_INTERRUPT_SOURCE;
         }
-        if self.audio.interrupt_pending() {
+        if self.audio.interrupt_pending() || self.voice_fiq_pending() {
             sources |= 1_u64 << SPU_INTERRUPT_SOURCE;
         }
         sources
@@ -774,6 +985,7 @@ impl Timer {
 
 impl Spg290Devices {
     pub(crate) const STATE_SIZE: usize = DacFifo::STATE_SIZE
+        + SpuVoices::STATE_SIZE
         + 0x1_0000 / 4 * 4
         + CdServo::STATE_SIZE
         + VideoController::STATE_SIZE
@@ -793,9 +1005,14 @@ impl Spg290Devices {
         + 4
         + CLOCK_REGISTER_COUNT * 4
         + 8;
+    pub(crate) const LEGACY_STATE_SIZE: usize = Self::STATE_SIZE
+        - (DacFifo::STATE_SIZE - DacFifo::LEGACY_STATE_SIZE)
+        - SpuVoices::STATE_SIZE
+        - (CdServo::STATE_SIZE - CdServo::LEGACY_STATE_SIZE);
 
     pub(crate) fn save_state(&self, writer: &mut crate::state::StateWriter) {
         self.audio.save_state(writer);
+        self.spu_voices.save_state(writer);
         writer.u32_slots(&self.spu_registers, 0x1_0000 / 4);
         self.cd.save_state(writer);
         self.video.save_state(writer);
@@ -825,8 +1042,17 @@ impl Spg290Devices {
     pub(crate) fn load_state(
         &mut self,
         reader: &mut crate::state::StateReader,
+        legacy: bool,
     ) -> Result<(), EmulatorError> {
-        self.audio.load_state(reader)?;
+        // The scheduler registry is transient: the next advance re-registers
+        // everything from the restored device state.
+        self.scheduler.reset();
+        self.audio.load_state(reader, legacy)?;
+        if legacy {
+            self.spu_voices = SpuVoices::default();
+        } else {
+            self.spu_voices.load_state(reader)?;
+        }
         for (value, stored) in self
             .spu_registers
             .iter_mut()
@@ -834,7 +1060,7 @@ impl Spg290Devices {
         {
             *value = stored;
         }
-        self.cd.load_state(reader)?;
+        self.cd.load_state(reader, legacy)?;
         self.video.load_state(reader)?;
         self.i2c.load_state(reader)?;
         self.card.load_state(reader)?;
@@ -1098,6 +1324,37 @@ mod tests {
 
         assert_eq!(devices.read_u32(SPU_BASE).unwrap(), 0x00ff);
         assert_eq!(devices.read_u32(SPU_BASE + 0xc000).unwrap(), 0x1234_5678);
+    }
+
+    #[test]
+    fn voice_fiq_requires_the_enable_bit_and_clears_on_status_write() {
+        let mut devices = Spg290Devices::new();
+        devices.write_u32(SPU_BASE + 4, 0x4000).unwrap();
+        devices.write_u32(SPU_BASE + 0x800, 0x10000).unwrap();
+        devices.write_u32(SPU_BASE + 0x1000, 1).unwrap();
+
+        let cycles = CPU_CLOCK_HZ / 1000;
+        assert!(!devices.render_spu_voices(cycles, &mut |_| 0xffff));
+        assert_eq!(devices.read_u32(SPU_BASE + 0x102c).unwrap(), 1);
+        assert_eq!(devices.read_u32(SPU_BASE + 0x100c).unwrap(), 1);
+        assert_eq!(
+            devices.active_interrupts() & (1_u64 << SPU_INTERRUPT_SOURCE),
+            0
+        );
+
+        devices.write_u32(SPU_BASE + 0x1008, 1).unwrap();
+        assert_eq!(
+            devices.take_pending_interrupts(),
+            1_u64 << SPU_INTERRUPT_SOURCE
+        );
+        devices.write_u32(SPU_BASE + 0x100c, 0).unwrap();
+        assert_eq!(devices.read_u32(SPU_BASE + 0x100c).unwrap(), 1);
+        devices.write_u32(SPU_BASE + 0x100c, 1).unwrap();
+        assert_eq!(devices.read_u32(SPU_BASE + 0x100c).unwrap(), 0);
+        assert_eq!(
+            devices.active_interrupts() & (1_u64 << SPU_INTERRUPT_SOURCE),
+            0
+        );
     }
 
     #[test]

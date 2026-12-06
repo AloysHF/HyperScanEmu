@@ -34,7 +34,7 @@ address.
 Implemented today:
 
 - PPU register/RAM windows at `0x0801_0000`, including separate character and sprite palettes, with cycle-driven VBlank status and IRQ source 53;
-- SPU register and internal SRAM windows, while DAC FIFO behavior remains the first synthesized audio path;
+- SPU register and internal SRAM windows, including 24 PCM and ADPCM voices;
 - DAC FIFO control at `0x0805_1034` through `0x0805_1474`, plus clock and buffer registers;
 - TVE mode/fade control, triple framebuffer addresses, buffer selection and MIU ready status;
 - interrupt pending, software interrupt, priority and mask registers at `0x080a_0000` through `0x080a_0024`;
@@ -64,15 +64,31 @@ have no external side effect because no write command has yet been identified.
 
 RFID pulse widths are measured in emulated CPU cycles and converted to the
 13.56 MHz carrier clock. REQA, WUPA, RID, READ, RALL, WRITE-E and WRITE-NE are
-implemented with framing, odd parity and protocol CRC responses.
+implemented with framing, odd parity and protocol CRC responses. A card image
+loaded with `--card` is written back when the guest changed it, and the HLE
+firmware-service path can transact against the inserted card without GPIO
+pulses.
 
 The CD path currently supports the validated single MODE1 data-track layout.
-CD audio requests remain an explicit error, and generated Q-subchannel CRC bytes
-are placeholders pending a subcode conformance test.
+Seeks cost 100-200 ms depending on distance before sector delivery resumes,
+matching retail load pacing. CD audio requests remain an explicit error, and
+generated Q-subchannel CRC bytes are placeholders pending a subcode
+conformance test.
+
+Peripheral events run through a unified scheduler: each device registers its
+next discrete event (timer wrap, I2C transfer completion, CD seek end, vblank
+start, frame end) in a central registry, and the bus advance path chunks
+emulated time at those registered boundaries. The idle-loop fast-forward
+shares this path: after enough consecutive steps at one program counter
+without a device-register write, the bus advances straight to the next
+registered event through the same tick code.
 
 The display path schedules NTSC/PAL frames from the 27 MHz pixel clock and
 converts the selected RGB565 direct framebuffer to XRGB8888. Progressive output
-duplicates line pairs as observed. PPU bitmap layers support line tables,
+duplicates line pairs as observed. A first-order composition model stretches
+the frame-end IRQ interval while the PPU is compositing: the period grows with
+the enabled layer count plus the sprite budget, capped at doubling (the
+interval measured on hardware for the heaviest scenes). PPU bitmap layers support line tables,
 positions, RGB565/ARGB1555 transparency, depth and blending. Character tiles use
 number tables and the character palette; sprites use their descriptor RAM,
 pattern buffer and independent palette.
@@ -99,8 +115,29 @@ Implemented behavior:
 
 The DAC follows its 54 MHz hardware clock, reads unsigned PCM from the configured
 ring buffer, emits signed stereo samples and raises SPU IRQ source 63 at each
-half-buffer boundary. Hardware synthesis registers remain future work.
+half-buffer boundary.
 
 The output queue contains interleaved signed 16-bit stereo frames and is drained
-once per video frame. The 24-channel PCM/ADPCM synthesizer, envelope engine and
-beat/envelope interrupts are not implemented yet.
+once per video frame.
+
+### Hardware voice channels 0-23
+
+The SPG2xx-style synthesizer sits alongside the FIFO and mixes with it at the
+44100 Hz output rate:
+
+- 4-bit IMA ADPCM (low nibble first, end code `0xffff`), the ADPCM36 block
+  codec (16-word blocks with a shift/coefficient header, Ben 10 sound
+  effects), 8-bit and 16-bit PCM with end codes;
+- per-channel word address, loop address, phase (sample rate), pan, channel
+  volume and envelope scaling;
+- `CH_ENABLE` with SPG2xx stop-flag gating: a voice that ended naturally
+  refuses to restart until the game clears its stop flag, the busy status
+  reads from `0x0805_103c`/`0x143c`;
+- per-channel sample clocks latch status at `0x0805_100c`/`0x0805_140c`.
+  Writing ones clears the corresponding bits. Enabled channel bits at
+  `0x0805_1008`/`0x0805_1408` route the status to the shared SPU FIQ;
+- a unified output mixer applies the VolSel control (control-flag bits 7:6)
+  and the master volume (`0x0805_1004`) to the summed voice and FIFO mix,
+  with the FIFO frame held and decayed when the stream runs dry.
+
+Voice sample fetches read guest DRAM. Loop (tone) mode is not implemented.

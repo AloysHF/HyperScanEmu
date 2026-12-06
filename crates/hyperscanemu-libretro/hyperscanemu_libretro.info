@@ -16,12 +16,12 @@ systemid = "hyperscan"
 # Libretro Features
 database = "HyperScan"
 supports_no_game = "false"
-firmware_count = 2
+firmware_count = 0
 savestate = "true"
 cheats = "false"
 input_descriptors = "true"
 memory_descriptors = "false"
-libretro_saves = "false"
+libretro_saves = "true"
 core_options = "false"
 load_subsystem = "false"
 hw_render = "false"
@@ -29,13 +29,5 @@ needs_fullpath = "true"
 disk_control = "false"
 is_experimental = "false"
 
-# Required firmware (fixed, case-sensitive names below <system>/hyperscanemu/)
-firmware0_path = "hyperscanemu/spg290.bin"
-firmware0_desc = "SPG290 internal ROM (32768 bytes)"
-firmware0_opt = "false"
-firmware1_path = "hyperscanemu/hyperscan.bin"
-firmware1_desc = "HyperScan BIOS (1048576 bytes)"
-firmware1_opt = "false"
-
-notes = "(!) Firmware file names are case-sensitive and must stay spg290.bin and hyperscan.bin.|(!) Both files are required; the internal ROM must be 32768 bytes and the BIOS 1048576 bytes."
-description = "HyperScanEmu is an evidence-driven, clean-room emulator for the Mattel HyperScan (Sunplus SPG290). This libretro core loads BIN/CUE/ZIP disc packages and requires legally dumped firmware in hyperscanemu/."
+notes = "(!) No BIOS files are required.|(!) The frontend save RAM (.srm) holds one 120-byte RFID card image."
+description = "HyperScanEmu emulates the Mattel HyperScan (Sunplus SPG290). This libretro core loads BIN/CUE/ZIP disc packages without firmware files."

@@ -1,7 +1,7 @@
 # RetroArch Core
 
 This guide covers installing and running the HyperScanEmu libretro core,
-loading content, firmware placement, supported features, and controls.
+loading content, supported features, and controls.
 
 ## Supported platforms
 
@@ -51,21 +51,7 @@ Download `hyperscan-emu-webos-libretro.tar.gz` from the
 `hyperscanemu_libretro.so` and `hyperscanemu_libretro.info` into the webOS
 RetroArch (or compatible) core/info locations used on the device.
 
-## Firmware
-
-Place legally dumped firmware in the frontend **system** directory:
-
-```text
-<system>/hyperscanemu/spg290.bin       32768 bytes
-<system>/hyperscanemu/hyperscan.bin  1048576 bytes
-```
-
-The folder and file names are case-sensitive. The core reads only this fixed
-location; it does not search the content directory or other candidate paths.
-The `.info` file declares the same paths, so RetroArch's core information page
-lists them as required firmware.
-
-See [Game File Formats](Game-File-Formats.md) for sizes and roles.
+The core boots games through native HLE. Load the disc package directly.
 
 ## Loading content
 
@@ -84,16 +70,25 @@ cargo run -p hyperscanemu -- <media.bin|media.cue|media.zip> --inspect
 
 - Video output using dynamic-size XRGB8888 frames
 - Two joypads plus left analog sticks
-- DAC FIFO audio callbacks (hardware synthesizer remains silent)
+- Audio callbacks for the DAC FIFO and 24 SPU voices
 - Full-path BIN/CUE/ZIP media loading
-- Required firmware discovery from the frontend system directory
-- Save states with a versioned `HSEM` header (format version 1)
+- Firmware-free HLE boot from the disc
+- Version 2 `HSEM` save states with HLE service state
+- One 120-byte RFID card in frontend-managed save RAM
 
-## Current limitations
+## RFID character cards and saves
 
-- No memory blocks are exposed yet.
-- Card image selection and atomic card saving remain frontend work.
-- Retail title/menu and gameplay have not been validated under RetroArch.
+Copy a 120-byte card image into RetroArch's configured save directory,
+using the content's base name and the `.srm` extension. For example, use
+`Game.srm` for `Game.cue` and load the game. An empty save (120 zero
+bytes) represents an empty reader. The core reports card writes through
+save RAM so RetroArch can persist them using its normal save settings.
+Press player one's **L3** (left-stick click) to eject or reinsert the card.
+The selected image remains in save RAM while the reader is empty.
+
+Create new save states after switching from a version that ran the
+original firmware. Existing HLE states use the same versioned envelope.
+A save state captures the card image as part of the emulated machine.
 
 ## Diagnostic frontends
 

@@ -1,7 +1,7 @@
 # Standalone Emulator
 
 This guide covers building and running the standalone `hyperscan-emu` binary,
-loading firmware and media, keyboard controls, headless diagnostics, and all
+loading media, keyboard controls, headless diagnostics, and all
 command-line options.
 
 Firmware and game media are not included. Obtain and dump them legally from
@@ -14,16 +14,17 @@ cargo build -p hyperscanemu --release
 target/release/hyperscan-emu game.cue
 ```
 
-BIN, single-track CUE, and ZIP disc packages are accepted. Firmware is loaded
-from a fixed location relative to the system directory (`system` by default):
+BIN, single-track CUE, and ZIP disc packages boot through HLE. For
+`--trace` or `--lle-boot` diagnostics, place legally dumped firmware under
+`--system-dir` (`system` by default):
 
 ```text
 system/hyperscanemu/spg290.bin       32768 bytes
 system/hyperscanemu/hyperscan.bin  1048576 bytes
 ```
 
-The directory and file names are case-sensitive. No other location or name is
-searched.
+The directory and file names are case-sensitive. See
+[Architecture](Architecture.md) for the boot modes.
 
 ## Synopsis
 
@@ -40,7 +41,7 @@ Examples:
 ```bash
 # Windowed play
 hyperscan-emu game.zip
-hyperscan-emu game.cue --system-dir system --scale 2 --fullscreen
+hyperscan-emu game.cue --scale 2 --fullscreen
 
 # Validate media only
 hyperscan-emu game.zip --inspect
@@ -49,10 +50,13 @@ hyperscan-emu game.zip --inspect
 hyperscan-emu --system-dir system --trace 200000
 
 # Headless run + PPM
-hyperscan-emu game.zip --system-dir system --headless --frames 300 --output frame.ppm
+hyperscan-emu game.zip --headless --frames 300 --output frame.ppm
 
 # Headless PNG screenshot
-hyperscan-emu game.zip --system-dir system -S startup.png --screenshot-frames 300
+hyperscan-emu game.zip -S startup.png --screenshot-frames 300
+
+# Compare a game against the original firmware
+hyperscan-emu game.zip --lle-boot --system-dir system --headless --frames 300
 ```
 
 ## Options
@@ -60,7 +64,9 @@ hyperscan-emu game.zip --system-dir system -S startup.png --screenshot-frames 30
 | Option | Default | Description |
 |---|---:|---|
 | `<MEDIA>` | — | Path to BIN, CUE, or ZIP game media. |
-| `--system-dir <DIR>` | `system` | Directory containing the `hyperscanemu/` firmware folder. |
+| `--system-dir <DIR>` | `system` | Directory containing firmware for `--trace` and `--lle-boot`. |
+| `--lle-boot` | off | Run the original firmware for diagnostic comparison. |
+| `--card <PATH>` | none | Insert a 120-byte RFID card image at boot. Press F8 to eject or reinsert it. |
 | `-s, --scale <1-8>` | `1` | Initial integer window scale. |
 | `-f, --fullscreen` | off | Open a borderless desktop-sized window. |
 | `-v, --volume <0-100>` | `100` | Host audio volume; zero disables audio. |
@@ -108,13 +114,13 @@ measured frontend FPS once per second.
 ## Headless PNG capture
 
 ```bash
-hyperscan-emu game.zip --system-dir system \
+hyperscan-emu game.zip \
   --screenshot startup.png --screenshot-frames 300
 ```
 
-This uses the same firmware, media, frame execution, and renderer lifecycle as
-the interactive frontend, but does not open a window or audio device. The PNG
-contains the native framebuffer without host scaling or letterboxing.
+The PNG captures the native framebuffer after the requested number of
+hardware frames, without host scaling. Windowed playback advances emulated
+time at 60 Hz and may display a completed hardware frame across several ticks.
 
 ## Diagnostic CLI
 
@@ -140,6 +146,10 @@ Optional environment variables:
 | Variable | Effect |
 |---|---|
 | `HYPERSCANEMU_FRAME_TRACE_INTERVAL` | Print frame state every N frames during headless runs. |
+| `HYPERSCANEMU_TRACE_SERVICE_CALLS` | Log firmware service calls, GPIO card edges, and timer raises to stderr. |
+| `HYPERSCANEMU_CPI` | Override the cycles-per-instruction estimate (default 6). Rescales how much emulated time each executed instruction costs. |
+| `HYPERSCANEMU_INPUT_SCRIPT` | Headless menu navigation: `frame:button,...` presses a controller-0 button for 20 frames from each frame (`start`, `select`, `green`, `red`, `blue`, `yellow`, `l`, `r`). |
+| `HYPERSCANEMU_WAV_OUT` | Record the drained audio stream to a stereo 44100 Hz WAV file. |
 | `HYPERSCANEMU_TRACE_CD_SUBCODE` | Include CD subcode details in the CD command trace. |
 
 ## Current compatibility

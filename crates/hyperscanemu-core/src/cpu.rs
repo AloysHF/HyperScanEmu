@@ -3,18 +3,38 @@ use crate::{Bus, EmulatorError};
 pub const RESET_PC: u32 = 0x9f00_0000;
 pub const CYCLES_PER_INSTRUCTION_ESTIMATE: u64 = 6;
 
+/// Runtime CPI override for pacing experiments (HYPERSCANEMU_CPI): the
+/// flat per-instruction estimate applies everywhere consistently, so the
+/// value only rescales how much emulated time each executed instruction
+/// costs. Read once at startup.
+fn cpi_override() -> Option<u64> {
+    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        std::env::var("HYPERSCANEMU_CPI")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value != 0)
+    })
+}
+
+/// Cycles charged per executed instruction (HYPERSCANEMU_CPI override or
+/// the flat estimate).
+pub fn cycles_per_instruction() -> u64 {
+    cpi_override().unwrap_or(CYCLES_PER_INSTRUCTION_ESTIMATE)
+}
+
 const FLAG_V: u32 = 1 << 0;
 const FLAG_C: u32 = 1 << 1;
 const FLAG_Z: u32 = 1 << 2;
 const FLAG_N: u32 = 1 << 3;
 const FLAG_T: u32 = 1 << 4;
 
-const CR_PSR: usize = 0;
-const CR_FLAGS: usize = 1;
-const CR_ECR: usize = 2;
-const CR_EXCEPTION_VECTOR: usize = 3;
-const CR_EPC: usize = 5;
-const CR_EMA: usize = 6;
+pub(crate) const CR_PSR: usize = 0;
+pub(crate) const CR_FLAGS: usize = 1;
+pub(crate) const CR_ECR: usize = 2;
+pub(crate) const CR_EXCEPTION_VECTOR: usize = 3;
+pub(crate) const CR_EPC: usize = 5;
+pub(crate) const CR_EMA: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -102,6 +122,15 @@ impl Score7 {
         self.cycles
     }
 
+    pub(crate) fn ce_registers(&self) -> [u32; 2] {
+        [self.ce_high, self.ce_low]
+    }
+
+    pub(crate) fn set_ce_registers(&mut self, [high, low]: [u32; 2]) {
+        self.ce_high = high;
+        self.ce_low = low;
+    }
+
     pub fn set_control_register(&mut self, index: usize, value: u32) -> Result<(), EmulatorError> {
         let register = self
             .control
@@ -119,9 +148,58 @@ impl Score7 {
         Ok(())
     }
 
+    /// Compact register dump for service-call tracing: the argument and
+    /// link registers plus the firmware context pointer.
+    fn service_register_dump(&self) -> String {
+        use std::fmt::Write as _;
+        let mut text = String::new();
+        for (index, register) in self.registers[..8].iter().enumerate() {
+            let _ = write!(text, "r{index}={register:08x} ");
+        }
+        let _ = write!(
+            text,
+            "r28={:08x} r29={:08x}",
+            self.registers[28], self.registers[29]
+        );
+        text
+    }
+
+    /// One-line CPU state dump for the firmware activity handoff snapshot.
+    fn handoff_cpu_dump(&self) -> String {
+        use std::fmt::Write as _;
+        let mut text = String::new();
+        let _ = writeln!(
+            text,
+            "BIOS-to-game handoff at PC {:08x} ({} estimated cycles):",
+            self.pc, self.cycles
+        );
+        let registers = (0..32)
+            .filter_map(|index| {
+                let value = self.registers[index];
+                (value != 0).then_some(format!("r{index}={value:08x}"))
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let _ = writeln!(text, "  registers: {registers}");
+        let controls = (0..8)
+            .map(|index| format!("cr{index}={:08x}", self.control[index]))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let _ = writeln!(
+            text,
+            "  controls: {controls} ce={:08x}:{:08x}",
+            self.ce_high, self.ce_low
+        );
+        text
+    }
+
+    pub(crate) fn interrupt_ready(&self) -> bool {
+        self.control[CR_PSR] & 1 != 0 && self.pending_interrupts != 0
+    }
+
     pub fn step(&mut self, bus: &mut Bus) -> Result<StepOutcome, EmulatorError> {
         self.previous_pc = self.pc;
-        if self.control[CR_PSR] & 1 != 0 && self.pending_interrupts != 0 {
+        if self.interrupt_ready() {
             let source = (63 - self.pending_interrupts.leading_zeros()) as u8;
             self.pending_interrupts &= !(1_u64 << source);
             self.enter_interrupt(source);
@@ -130,7 +208,50 @@ impl Score7 {
                 width: 0,
             });
         }
-        let raw = bus.read_u32(self.pc & !3)?;
+        let fetch_word = self.pc & !3;
+        match bus.begin_bios_fetch(fetch_word, self.cycles) {
+            crate::FetchEvent::Handoff => {
+                let mut snapshot = self.handoff_cpu_dump();
+                bus.append_handoff_snapshot(&mut snapshot);
+                bus.capture_handoff_dram();
+                eprintln!("{snapshot}");
+            }
+            crate::FetchEvent::ResidentEnter if bus.bios_trace_service_logging() => {
+                let entry = fetch_word & crate::ADDRESS_MASK;
+                eprintln!(
+                    "[svc-in] pc={entry:04x} cycles={} {}",
+                    self.cycles,
+                    self.service_register_dump()
+                );
+                if entry == 0x89c
+                    || matches!(entry, 0x80c | 0x818 | 0x824 | 0x830 | 0x83c | 0x848 | 0x854)
+                {
+                    for index in [1usize, 4] {
+                        if let Some(address) = self.register(index) {
+                            let bytes: Vec<String> = (0..64u32)
+                                .filter_map(|offset| {
+                                    bus.read_u8(address.wrapping_add(offset))
+                                        .ok()
+                                        .map(|byte| format!("{byte:02x}"))
+                                })
+                                .collect();
+                            eprintln!("[svc-arg] r{index}={address:08x} {}", bytes.join(""));
+                        }
+                    }
+                }
+            }
+            crate::FetchEvent::ResidentExit if bus.bios_trace_service_logging() => {
+                eprintln!(
+                    "[svc-out] to={:04x} cycles={} {}",
+                    fetch_word & crate::ADDRESS_MASK,
+                    self.cycles,
+                    self.service_register_dump()
+                );
+            }
+            _ => {}
+        }
+        let raw = bus.read_u32(fetch_word)?;
+        bus.end_bios_fetch();
         let format = ((raw >> 30) & 2) | ((raw >> 15) & 1);
         let outcome = match format {
             0 => {
@@ -166,7 +287,7 @@ impl Score7 {
             }
             _ => unreachable!(),
         };
-        self.cycles = self.cycles.wrapping_add(CYCLES_PER_INSTRUCTION_ESTIMATE);
+        self.cycles = self.cycles.wrapping_add(cycles_per_instruction());
         Ok(outcome)
     }
 
@@ -883,6 +1004,11 @@ impl Score7 {
         self.pc = (self.control[CR_EXCEPTION_VECTOR] & 0xffff_0000)
             .wrapping_add(0x200)
             .wrapping_add(u32::from(source) << shift);
+    }
+
+    pub(crate) fn enter_resident_interrupt(&mut self, source: u8) {
+        self.previous_pc = self.pc;
+        self.enter_interrupt(source);
     }
 
     fn unsupported<T>(&self, instruction: u32, width: u8) -> Result<T, EmulatorError> {

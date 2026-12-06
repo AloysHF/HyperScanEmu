@@ -45,6 +45,9 @@ pub(crate) struct CardDevice {
     command: Vec<u8>,
     response: Vec<bool>,
     response_index: usize,
+    /// Payload of the most recent response (no framing or CRC); used by the
+    /// direct transaction path.
+    last_payload: Vec<u8>,
 }
 
 impl CardDevice {
@@ -56,6 +59,15 @@ impl CardDevice {
         self.command.clear();
         self.response.clear();
         self.response_index = 0;
+        self.last_payload.clear();
+    }
+
+    pub(crate) fn has_card(&self) -> bool {
+        self.image.is_some()
+    }
+
+    pub(crate) fn image(&self) -> Option<&CardImage> {
+        self.image.as_ref()
     }
 
     pub(crate) fn insert(&mut self, image: CardImage) -> Option<CardImage> {
@@ -82,10 +94,12 @@ impl CardDevice {
         self.line_state = state;
         let pulse_cycles = std::mem::take(&mut self.elapsed_cycles);
         if state {
+            self.edge_trace(state, pulse_cycles);
             return;
         }
 
         let radio_clocks = pulse_cycles.saturating_mul(113) / 900;
+        self.edge_trace(state, pulse_cycles);
         if radio_clocks < 1_000 {
             if radio_clocks >= 500 {
                 self.received_byte |= 1 << self.bit_position;
@@ -119,6 +133,47 @@ impl CardDevice {
         self.image.is_some()
             && bit_index < self.response.len()
             && (self.response[bit_index] ^ (self.response_index & 1 != 0))
+    }
+
+    /// Env-gated edge trace for timing measurements: every GPIO bit-1 edge
+    /// with its CPU-cycle width, so LLE runs can correlate the BIOS's card
+    /// code with the firmware service entries that wrap it.
+    fn edge_trace(&self, state: bool, pulse_cycles: u64) {
+        if std::env::var_os(crate::SERVICE_TRACE_ENV_VAR).is_none() {
+            return;
+        }
+        static EDGES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let edge = EDGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if edge < 64 || edge.is_multiple_of(64) {
+            eprintln!(
+                "[card-edge] n={edge} state={state} cycles={pulse_cycles} cmd_len={} bits={}",
+                self.command.len(),
+                self.bit_position
+            );
+        }
+    }
+
+    /// Direct transaction for the native card services: feed a command's
+    /// bytes through the same protocol path the pulse decoder uses and
+    /// return the response payload bytes (without the framing, parity and
+    /// CRC the pulse level adds). An absent card yields an empty response.
+    pub(crate) fn direct_transact(&mut self, command: &[u8]) -> Vec<u8> {
+        if self.image.is_none() {
+            return Vec::new();
+        }
+        // Reuse the pulse-level command assembly: first byte carries 7 bits,
+        // the rest 8 bits each.
+        let Some((&opcode, payload)) = command.split_first() else {
+            return Vec::new();
+        };
+        self.last_payload.clear();
+        self.command.clear();
+        self.command.push(opcode & 0x7f);
+        self.received_byte = 0;
+        self.bit_position = 0;
+        self.command.extend_from_slice(payload);
+        self.check_command();
+        std::mem::take(&mut self.last_payload)
     }
 
     fn check_command(&mut self) {
@@ -180,6 +235,7 @@ impl CardDevice {
     }
 
     fn make_response(&mut self, data: &[u8], add_crc: bool) {
+        self.last_payload = data.to_vec();
         self.response_index = 0;
         self.response.clear();
         self.add_response_byte(0, false);
@@ -354,6 +410,38 @@ mod tests {
 
         assert_eq!(image.bytes()[12], 0x55);
         assert!(image.is_dirty());
+    }
+
+    #[test]
+    fn direct_transactions_match_the_pulse_path() {
+        let mut bytes = [0; CARD_SIZE];
+        bytes[10] = 0xa5;
+        let mut card = CardDevice::default();
+        card.insert(CardImage::from_bytes(&bytes).unwrap());
+
+        assert_eq!(card.direct_transact(&[0x26]), vec![0, 0]);
+
+        let mut rid = [0; 9];
+        rid[0] = 0x78;
+        assert_eq!(card.direct_transact(&rid)[..2], [0x11, 0]);
+
+        let mut read = [0; 9];
+        read[0] = 0x01;
+        read[1] = 10;
+        assert_eq!(card.direct_transact(&read), vec![10, 0xa5]);
+
+        let mut write = [0; 9];
+        write[0] = 0x53;
+        write[1] = 12;
+        write[2] = 0x55;
+        assert_eq!(card.direct_transact(&write), vec![12, 0x55]);
+        assert_eq!(card.eject().unwrap().bytes()[12], 0x55);
+
+        let mut card = CardDevice::default();
+        assert!(
+            card.direct_transact(&[0x26]).is_empty(),
+            "no card, no response"
+        );
     }
 
     #[test]

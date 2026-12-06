@@ -1,18 +1,17 @@
+use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Mutex;
 
 use hyperscanemu_core::{
-    firmware, ControllerButton, ControllerState, Emulator, InputState, BIOS_ROM_SIZE,
-    DISPLAY_HEIGHT, DISPLAY_WIDTH, INTERNAL_ROM_SIZE,
+    CardImage, ControllerButton, ControllerState, Emulator, InputState, CARD_SIZE, DISPLAY_HEIGHT,
+    DISPLAY_WIDTH,
 };
 use hyperscanemu_media::load_disc;
 
 const RETRO_API_VERSION: u32 = 1;
 const RETRO_ENVIRONMENT_SET_MESSAGE: u32 = 6;
-#[cfg(not(target_os = "emscripten"))]
-const RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY: u32 = 9;
 const RETRO_ENVIRONMENT_SET_PIXEL_FORMAT: u32 = 10;
 #[cfg(not(target_os = "emscripten"))]
 const RETRO_ENVIRONMENT_GET_LOG_INTERFACE: u32 = 27;
@@ -21,12 +20,13 @@ const RETRO_LOG_INFO: u32 = 1;
 const RETRO_LOG_WARN: u32 = 2;
 const RETRO_LOG_ERROR: u32 = 3;
 /// Save-state envelope: 4-byte magic followed by a little-endian format
-/// version. Bump the version whenever the core's state layout changes so stale
-/// states are rejected instead of restoring into the wrong fields.
+/// version. Version 1 was used for LLE states.
 const SAVE_STATE_MAGIC: [u8; 4] = *b"HSEM";
-const SAVE_STATE_FORMAT: u32 = 1;
+const LEGACY_SAVE_STATE_FORMAT: u32 = 1;
+const SAVE_STATE_FORMAT: u32 = 2;
 const SAVE_STATE_HEADER_LEN: usize = SAVE_STATE_MAGIC.len() + std::mem::size_of::<u32>();
 const RETRO_REGION_NTSC: u32 = 0;
+const RETRO_MEMORY_SAVE_RAM: u32 = 0;
 const RETRO_DEVICE_JOYPAD: u32 = 1;
 const RETRO_DEVICE_ANALOG: u32 = 5;
 const RETRO_DEVICE_INDEX_ANALOG_LEFT: u32 = 0;
@@ -46,6 +46,7 @@ const JOYPAD_L: u32 = 10;
 const JOYPAD_R: u32 = 11;
 const JOYPAD_L2: u32 = 12;
 const JOYPAD_R2: u32 = 13;
+const JOYPAD_L3: u32 = 14;
 
 type EnvironmentCallback = unsafe extern "C" fn(command: u32, data: *mut c_void) -> bool;
 type VideoCallback =
@@ -124,6 +125,9 @@ struct RetroState {
     input_poll: Option<InputPollCallback>,
     input_state: Option<InputStateCallback>,
     emulator: Option<Emulator>,
+    published_card: [u8; CARD_SIZE],
+    card_button_down: bool,
+    stopped: bool,
 }
 
 impl RetroState {
@@ -136,10 +140,61 @@ impl RetroState {
             input_poll: None,
             input_state: None,
             emulator: None,
+            published_card: EMPTY_CARD,
+            card_button_down: false,
+            stopped: false,
         }
     }
 }
 
+const EMPTY_CARD: [u8; CARD_SIZE] = [0; CARD_SIZE];
+
+// Keep save RAM at one address for the lifetime of the loaded content.
+struct CardSave(UnsafeCell<[u8; CARD_SIZE]>);
+
+// SAFETY: core accesses are serialized by STATE. The frontend must synchronize
+// accesses through retro_get_memory_data with frame and state calls, as with
+// other libretro save RAM.
+unsafe impl Sync for CardSave {}
+
+impl CardSave {
+    fn apply_frontend_save(&self, published: &mut [u8; CARD_SIZE], emulator: &mut Emulator) {
+        let bytes = unsafe { self.0.get().read() };
+        if bytes == *published {
+            return;
+        }
+        *published = bytes;
+        Self::insert(emulator, bytes);
+    }
+
+    fn insert(emulator: &mut Emulator, bytes: [u8; CARD_SIZE]) {
+        if bytes == EMPTY_CARD {
+            emulator.eject_card();
+        } else {
+            emulator.insert_card(CardImage::from_bytes(&bytes).expect("fixed-size card"));
+        }
+    }
+
+    fn publish(&self, bytes: [u8; CARD_SIZE]) {
+        // Avoid rewriting save RAM during frames that leave the card unchanged.
+        if unsafe { self.0.get().read() } != bytes {
+            unsafe { self.0.get().write(bytes) };
+        }
+    }
+
+    fn capture(&self, published: &mut [u8; CARD_SIZE], emulator: &Emulator) {
+        // Save RAM keeps the selected card while the virtual reader is empty.
+        if let Some(card) = emulator.card() {
+            *published = *card.bytes();
+            self.publish(*published);
+        } else {
+            // A frontend can load save RAM just before restoring an empty reader.
+            *published = unsafe { self.0.get().read() };
+        }
+    }
+}
+
+static CARD_SAVE: CardSave = CardSave(UnsafeCell::new(EMPTY_CARD));
 static STATE: Mutex<RetroState> = Mutex::new(RetroState::new());
 
 /// The frontend log callback lives in its own lock so diagnostics can be
@@ -377,8 +432,13 @@ pub extern "C" fn retro_set_controller_port_device(_port: u32, _device: u32) {
 #[no_mangle]
 pub extern "C" fn retro_reset() {
     guard((), || {
-        if let Some(emulator) = &mut lock_state().emulator {
-            emulator.reset();
+        let mut state = lock_state();
+        if let Some(emulator) = &mut state.emulator {
+            if let Err(error) = emulator.reset() {
+                log_error(&format!("HyperScanEmu: reset failed: {error}"));
+            } else {
+                state.stopped = false;
+            }
         }
     });
 }
@@ -394,14 +454,34 @@ pub extern "C" fn retro_run() {
             .input_state
             .map(|callback| unsafe { poll_input(callback) })
             .unwrap_or_default();
+        let card_pressed = state
+            .input_state
+            .is_some_and(|callback| unsafe { callback(0, RETRO_DEVICE_JOYPAD, 0, JOYPAD_L3) != 0 });
+        let toggle_card = card_pressed && !state.card_button_down;
+        state.card_button_down = card_pressed;
         let video = state.video;
         let audio = state.audio;
         let audio_batch = state.audio_batch;
-        let Some(emulator) = &mut state.emulator else {
+        let RetroState {
+            emulator,
+            published_card,
+            stopped,
+            ..
+        } = &mut *state;
+        let Some(emulator) = emulator.as_mut().filter(|_| !*stopped) else {
             return;
         };
+        CARD_SAVE.apply_frontend_save(published_card, emulator);
+        if toggle_card && emulator.eject_card().is_none() {
+            CardSave::insert(emulator, *published_card);
+        }
         emulator.set_input(input);
-        if emulator.run_frame().is_err() {
+        let outcome = emulator.run_frontend_frame();
+        CARD_SAVE.capture(published_card, emulator);
+        if let Err(error) = outcome {
+            *stopped = true;
+            drop(state);
+            fail(&format!("HyperScan: emulation stopped.\n{error}"));
             return;
         }
 
@@ -435,9 +515,9 @@ fn write_save_state_header(buffer: &mut [u8]) {
         .copy_from_slice(&SAVE_STATE_FORMAT.to_le_bytes());
 }
 
-/// Validate the envelope and return the core payload. The caller logs the
+/// Validate the envelope and return its version with the core payload. The caller logs the
 /// reason so an incompatible state is rejected with a visible warning.
-fn read_save_state_payload(data: &[u8]) -> Result<&[u8], String> {
+fn read_save_state_payload(data: &[u8]) -> Result<(u32, &[u8]), String> {
     if data.len() < SAVE_STATE_HEADER_LEN {
         return Err("the buffer is shorter than the save-state header".to_owned());
     }
@@ -449,12 +529,12 @@ fn read_save_state_payload(data: &[u8]) -> Result<&[u8], String> {
             .try_into()
             .unwrap(),
     );
-    if version != SAVE_STATE_FORMAT {
+    if !matches!(version, LEGACY_SAVE_STATE_FORMAT | SAVE_STATE_FORMAT) {
         return Err(format!(
             "format version {version} is not supported (this core writes version {SAVE_STATE_FORMAT})"
         ));
     }
-    Ok(&data[SAVE_STATE_HEADER_LEN..])
+    Ok((version, &data[SAVE_STATE_HEADER_LEN..]))
 }
 
 #[no_mangle]
@@ -499,7 +579,7 @@ pub extern "C" fn retro_unserialize(data: *const c_void, size: usize) -> bool {
         }
         // SAFETY: the frontend guarantees `size` readable bytes at `data`.
         let buffer = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) };
-        let payload = match read_save_state_payload(buffer) {
+        let (version, payload) = match read_save_state_payload(buffer) {
             Ok(payload) => payload,
             Err(reason) => {
                 log_warn(&format!("HyperScanEmu: rejecting save state: {reason}"));
@@ -507,12 +587,32 @@ pub extern "C" fn retro_unserialize(data: *const c_void, size: usize) -> bool {
             }
         };
         let mut state = lock_state();
-        let Some(emulator) = state.emulator.as_mut() else {
+        let RetroState {
+            emulator,
+            published_card,
+            stopped,
+            ..
+        } = &mut *state;
+        let Some(emulator) = emulator.as_mut() else {
             log_warn("HyperScanEmu: rejecting save state: no content is loaded");
             return false;
         };
+        let payload = if version == LEGACY_SAVE_STATE_FORMAT {
+            log_warn("HyperScanEmu: rejecting save state: version 1 lacks HLE service state");
+            return false;
+        } else if payload.len() == Emulator::LEGACY_HLE_STATE_SIZE {
+            payload
+        } else {
+            let Some(payload) = payload.get(..emulator.state_size()) else {
+                log_warn("HyperScanEmu: rejecting save state: the payload is truncated");
+                return false;
+            };
+            payload
+        };
         match emulator.deserialize(payload) {
             Ok(()) => {
+                CARD_SAVE.capture(published_card, emulator);
+                *stopped = false;
                 log_info("HyperScanEmu: save state restored");
                 true
             }
@@ -550,20 +650,11 @@ pub unsafe extern "C" fn retro_load_game(game: *const RetroGameInfo) -> bool {
         };
         let path = PathBuf::from(path);
 
-        // Frames are emitted as XRGB8888; declare it before reading firmware
-        // or the disc so a frontend that cannot show it fails fast.
+        // Declare XRGB8888 before opening the disc so unsupported frontends fail fast.
         if !declare_pixel_format() {
             return fail("HyperScan: this frontend does not support XRGB8888 video.");
         }
 
-        let root = match firmware_root() {
-            Ok(root) => root,
-            Err(error) => return fail(&firmware_location_error(&error)),
-        };
-        let firmware = match firmware::load(&root) {
-            Ok(firmware) => firmware,
-            Err(error) => return fail(&firmware_location_error(&error.to_string())),
-        };
         let disc = match load_disc(&path) {
             Ok(disc) => disc,
             Err(error) => {
@@ -574,25 +665,22 @@ pub unsafe extern "C" fn retro_load_game(game: *const RetroGameInfo) -> bool {
             }
         };
 
-        let mut emulator = Emulator::new(firmware);
+        let mut emulator = Emulator::new_hle();
         emulator.attach_disc(disc);
-        lock_state().emulator = Some(emulator);
+        if let Err(error) = emulator.boot_hle() {
+            return fail(&format!("HyperScan: HLE boot failed.\n{error}"));
+        }
+        {
+            let mut state = lock_state();
+            state.published_card = EMPTY_CARD;
+            CARD_SAVE.publish(EMPTY_CARD);
+            state.emulator = Some(emulator);
+            state.stopped = false;
+            state.card_button_down = false;
+        }
         log_info(&format!("HyperScanEmu: loaded {}", path.display()));
         true
     })
-}
-
-/// Explain where the core looked for its firmware and what it needs.
-fn firmware_location_error(detail: &str) -> String {
-    let location = match firmware_root() {
-        Ok(root) => root.join(firmware::FIRMWARE_DIR).display().to_string(),
-        Err(_) => "(frontend did not report a system directory)".to_owned(),
-    };
-    format!(
-        "HyperScan: cannot load firmware.\n{detail}\n\n\
-         Copy spg290.bin ({INTERNAL_ROM_SIZE} bytes) and \
-         hyperscan.bin ({BIOS_ROM_SIZE} bytes) into:\n{location}"
-    )
 }
 
 #[no_mangle]
@@ -615,13 +703,26 @@ pub extern "C" fn retro_get_region() -> u32 {
 }
 
 #[no_mangle]
-pub extern "C" fn retro_get_memory_data(_id: u32) -> *mut c_void {
-    guard(ptr::null_mut(), ptr::null_mut)
+pub extern "C" fn retro_get_memory_data(id: u32) -> *mut c_void {
+    guard(ptr::null_mut(), || {
+        let state = lock_state();
+        if id == RETRO_MEMORY_SAVE_RAM && state.emulator.is_some() {
+            CARD_SAVE.0.get().cast()
+        } else {
+            ptr::null_mut()
+        }
+    })
 }
 
 #[no_mangle]
-pub extern "C" fn retro_get_memory_size(_id: u32) -> usize {
-    guard(0, || 0)
+pub extern "C" fn retro_get_memory_size(id: u32) -> usize {
+    guard(0, || {
+        if id == RETRO_MEMORY_SAVE_RAM && lock_state().emulator.is_some() {
+            CARD_SIZE
+        } else {
+            0
+        }
+    })
 }
 
 unsafe fn poll_input(callback: InputStateCallback) -> InputState {
@@ -688,64 +789,13 @@ fn analog_to_u8(value: i16) -> u8 {
     ((i32::from(value) + 32_768) * 255 / 65_535) as u8
 }
 
-#[cfg(not(target_os = "emscripten"))]
-unsafe fn c_path(path: *const c_char) -> Option<PathBuf> {
-    if path.is_null() {
-        return None;
-    }
-    Some(PathBuf::from(
-        CStr::from_ptr(path).to_string_lossy().as_ref(),
-    ))
-}
-
-/// Root below which every frontend keeps its firmware.
-///
-/// EmulatorJS extracts archives into the wasm filesystem root and does not
-/// report a RetroArch system directory, so `/` is the root there.
-fn firmware_root() -> Result<PathBuf, String> {
-    #[cfg(target_os = "emscripten")]
-    {
-        Ok(PathBuf::from("/"))
-    }
-    #[cfg(not(target_os = "emscripten"))]
-    {
-        // SAFETY: the environment callback is only called with the documented
-        // GET_SYSTEM_DIRECTORY payload.
-        unsafe { system_directory() }
-            .ok_or_else(|| "the frontend did not report a system directory".to_owned())
-    }
-}
-
-#[cfg(not(target_os = "emscripten"))]
-unsafe fn system_directory() -> Option<PathBuf> {
-    let environment = lock_state().environment?;
-    let mut directory: *const c_char = ptr::null();
-    if !environment(
-        RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY,
-        (&mut directory as *mut *const c_char).cast(),
-    ) || directory.is_null()
-    {
-        return None;
-    }
-    c_path(directory)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hyperscanemu_core::Firmware;
 
     #[test]
     fn reports_supported_api_version() {
         assert_eq!(retro_api_version(), RETRO_API_VERSION);
-    }
-
-    fn test_emulator() -> Emulator {
-        let mut internal = vec![0; INTERNAL_ROM_SIZE];
-        let mut bios = vec![0; BIOS_ROM_SIZE];
-        internal[INTERNAL_ROM_SIZE - 1] = 1;
-        bios[BIOS_ROM_SIZE - 1] = 1;
-        Emulator::new(Firmware::from_parts(&internal, &bios).unwrap())
     }
 
     #[test]
@@ -755,10 +805,15 @@ mod tests {
         write_save_state_header(&mut buffer);
         assert_eq!(
             read_save_state_payload(&buffer).unwrap(),
-            &[1_u8, 2, 3][..],
+            (SAVE_STATE_FORMAT, &[1_u8, 2, 3][..]),
             "a freshly written envelope must be accepted"
         );
 
+        buffer[SAVE_STATE_MAGIC.len()] = LEGACY_SAVE_STATE_FORMAT as u8;
+        assert_eq!(
+            read_save_state_payload(&buffer).unwrap(),
+            (LEGACY_SAVE_STATE_FORMAT, &[1_u8, 2, 3][..])
+        );
         buffer[SAVE_STATE_MAGIC.len()] = 0xFF;
         assert!(
             read_save_state_payload(&buffer).is_err(),
@@ -774,15 +829,28 @@ mod tests {
 
     #[test]
     fn abi_round_trip_rejects_unknown_versions() {
-        let mut emulator = test_emulator();
-        emulator.run_instructions(4).unwrap();
-        lock_state().emulator = Some(emulator);
+        let mut emulator = Emulator::new_hle();
+        let core_size = emulator.state_size();
+        let card = [0x17; CARD_SIZE];
+        emulator.insert_card(CardImage::from_bytes(&card).unwrap());
+        {
+            let mut state = lock_state();
+            CARD_SAVE.capture(&mut state.published_card, &emulator);
+            state.emulator = Some(emulator);
+        }
 
         let size = retro_serialize_size();
-        assert_eq!(size, SAVE_STATE_HEADER_LEN + Emulator::STATE_SIZE);
+        assert_eq!(size, SAVE_STATE_HEADER_LEN + core_size);
         let mut buffer = vec![0_u8; size];
         assert!(retro_serialize(buffer.as_mut_ptr().cast(), size));
         assert_eq!(&buffer[..SAVE_STATE_MAGIC.len()], b"HSEM");
+
+        let mut incompatible = buffer.clone();
+        incompatible[SAVE_STATE_MAGIC.len()] = LEGACY_SAVE_STATE_FORMAT as u8;
+        assert!(!retro_unserialize(
+            incompatible.as_ptr().cast(),
+            incompatible.len()
+        ));
 
         let mut from_the_future = buffer.clone();
         from_the_future[SAVE_STATE_MAGIC.len()] = SAVE_STATE_FORMAT as u8 + 1;
@@ -791,8 +859,44 @@ mod tests {
             from_the_future.len()
         ));
 
+        let save_ram = retro_get_memory_data(RETRO_MEMORY_SAVE_RAM).cast::<[u8; CARD_SIZE]>();
+        assert_eq!(retro_get_memory_size(RETRO_MEMORY_SAVE_RAM), CARD_SIZE);
+        assert_eq!(save_ram, CARD_SAVE.0.get());
+        assert_eq!(unsafe { CARD_SAVE.0.get().read() }, card);
+        let replacement = [0x31; CARD_SIZE];
+        unsafe { CARD_SAVE.0.get().write(replacement) };
+        {
+            let mut state = lock_state();
+            let RetroState {
+                emulator,
+                published_card,
+                ..
+            } = &mut *state;
+            let emulator = emulator.as_mut().unwrap();
+            CARD_SAVE.apply_frontend_save(published_card, emulator);
+            assert_eq!(emulator.card().unwrap().bytes(), &replacement);
+            emulator.eject_card();
+            *published_card = EMPTY_CARD;
+            CARD_SAVE.capture(published_card, emulator);
+            assert_eq!(*published_card, replacement);
+            assert_eq!(unsafe { CARD_SAVE.0.get().read() }, replacement);
+            CardSave::insert(emulator, *published_card);
+            assert_eq!(emulator.card().unwrap().bytes(), &replacement);
+        }
         assert!(retro_unserialize(buffer.as_ptr().cast(), buffer.len()));
-        lock_state().emulator = None;
+        assert_eq!(
+            retro_get_memory_data(RETRO_MEMORY_SAVE_RAM),
+            save_ram.cast()
+        );
+        assert_eq!(unsafe { CARD_SAVE.0.get().read() }, card);
+
+        let mut padded = vec![0xff; size + 64];
+        assert!(retro_serialize(padded.as_mut_ptr().cast(), padded.len()));
+        assert!(retro_unserialize(padded.as_ptr().cast(), padded.len()));
+        assert!(!retro_unserialize(padded.as_ptr().cast(), size - 1));
+        retro_unload_game();
+        assert!(retro_get_memory_data(RETRO_MEMORY_SAVE_RAM).is_null());
+        assert_eq!(retro_get_memory_size(RETRO_MEMORY_SAVE_RAM), 0);
     }
 
     #[test]

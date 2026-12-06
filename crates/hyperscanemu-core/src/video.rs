@@ -113,16 +113,16 @@ impl VideoController {
         let mut raised = false;
         while cycles > 0 {
             let frame_cycles = self.frame_cycles();
-            let next = (self.frame_cycle + cycles).min(frame_cycles);
+            let consumed = cycles.min(frame_cycles.saturating_sub(self.frame_cycle).max(1));
+            let next = self.frame_cycle.saturating_add(consumed);
             let blank_start = self.vblank_start_cycle();
             if self.frame_cycle < blank_start && next >= blank_start {
                 self.irq_status |= 1;
                 raised |= self.irq_control & 1 != 0;
             }
-            let consumed = next - self.frame_cycle;
             self.frame_cycle = next;
             cycles -= consumed;
-            if self.frame_cycle == frame_cycles {
+            if self.frame_cycle >= frame_cycles {
                 self.irq_status |= 2;
                 raised |= self.irq_control & 2 != 0;
                 self.frame_cycle = 0;
@@ -136,7 +136,21 @@ impl VideoController {
     }
 
     pub(crate) fn cycles_until_frame_end(&self) -> u64 {
-        self.frame_cycles() - self.frame_cycle
+        self.frame_cycles().saturating_sub(self.frame_cycle).max(1)
+    }
+
+    /// Cycles until the next vblank-start crossing and the next frame-end
+    /// crossing, for the event scheduler's registrations.
+    pub(crate) fn event_boundaries(&self) -> (u64, u64) {
+        let blank = self.vblank_start_cycle();
+        let cycle = self.frame_cycle;
+        let to_end = self.cycles_until_frame_end();
+        let to_blank = if cycle < blank && blank - cycle < to_end {
+            blank - cycle
+        } else {
+            to_end + blank
+        };
+        (to_blank, to_end)
     }
 
     pub(crate) fn direct_frame_state(&self) -> DirectFrameState {
@@ -259,7 +273,30 @@ impl VideoController {
     fn frame_cycles(&self) -> u64 {
         let (horizontal, vertical) = self.timing();
         let fields = if self.tve_control & 1 != 0 { 2 } else { 1 };
-        horizontal * vertical * fields * (CPU_CLOCK_HZ / PERIPHERAL_CLOCK_HZ)
+        let base = horizontal * vertical * fields * (CPU_CLOCK_HZ / PERIPHERAL_CLOCK_HZ);
+        base + self.composition_overhead(base)
+    }
+
+    /// First-order composition time model: the PPU stretches the frame
+    /// period while it is compositing, so the frame-end IRQ interval grows
+    /// with the active scene complexity. Flick measured up to 2x on the
+    /// heaviest scenes; the load here counts enabled layers plus the sprite
+    /// budget, capped at doubling.
+    fn composition_overhead(&self, base: u64) -> u64 {
+        // Layer controls sit at register offsets 0x2c, 0x48, 0x64 with the
+        // enable in bit 3, matching the renderer's gating; the sprite budget
+        // lives in register 2 with its enable in register 1 bit 0.
+        const LOAD_SCALE: u64 = 5 * 512;
+        let layers = [0x2c / 4, 0x48 / 4, 0x64 / 4]
+            .into_iter()
+            .filter(|&slot| self.ppu_registers[slot] & 8 != 0)
+            .count() as u64;
+        let sprite_load = if self.ppu_registers[1] & 1 != 0 {
+            (u64::from(self.ppu_registers[2] & 0x1ff) * 5).min(2 * 512)
+        } else {
+            0
+        };
+        base * (layers * 512 + sprite_load) / LOAD_SCALE
     }
 
     fn vblank_start_cycle(&self) -> u64 {
@@ -340,6 +377,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn composition_load_stretches_the_frame_period_and_caps_at_doubling() {
+        let mut video = VideoController::default();
+        video.write(TVE_CONTROL, 4).unwrap();
+        let idle = video.frame_cycles();
+        assert_eq!(idle, 858 * 525 * 4, "no active layers means no stretch");
+
+        // One enabled layer control (bit 3) stretches the frame period.
+        video.write(0x0801_002c, 8).unwrap();
+        let one_layer = video.frame_cycles();
+        assert_eq!(one_layer, idle + idle * 20 / 100);
+
+        // Every layer plus an enabled full sprite budget caps the stretch
+        // at 2x (register 1 bit 0 enables sprites, register 2 is the count).
+        video.write(0x0801_0048, 8).unwrap();
+        video.write(0x0801_0064, 8).unwrap();
+        video.write(0x0801_0008, 0x7fff).unwrap();
+        video.write(0x0801_0004, 1).unwrap();
+        assert_eq!(video.frame_cycles(), idle * 2);
+    }
+
+    #[test]
     fn video_modes_select_expected_geometry_and_timing() {
         let mut video = VideoController::default();
         assert_eq!(
@@ -367,6 +425,20 @@ mod tests {
             (640, 240)
         );
         assert_eq!(video.frame_cycles(), 864 * 625 * 2 * 4);
+    }
+
+    #[test]
+    fn shrinking_the_frame_period_ends_an_overdue_frame() {
+        let mut video = VideoController::default();
+        let short_period = video.cycles_until_frame_end();
+        video.write(TVE_CONTROL, 1).unwrap();
+        video.write(PPU_BASE + 0x80, 2).unwrap();
+        assert!(!video.tick(short_period + 1));
+        video.write(TVE_CONTROL, 0).unwrap();
+
+        assert_eq!(video.event_boundaries().1, 1);
+        assert!(video.tick(1));
+        assert_eq!(video.cycles_until_frame_end(), short_period);
     }
 
     #[test]

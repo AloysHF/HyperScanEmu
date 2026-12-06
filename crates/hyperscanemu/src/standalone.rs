@@ -13,11 +13,30 @@ use crate::cli::PlayOptions;
 
 const FRAMES_PER_SECOND: usize = 60;
 
+pub(crate) fn new_emulator(system_dir: &Path, lle_boot: bool) -> Result<Emulator> {
+    if lle_boot {
+        let firmware = hyperscanemu_core::firmware::load(system_dir)
+            .context("--lle-boot requires the original firmware images")?;
+        Ok(Emulator::new(firmware))
+    } else {
+        Ok(Emulator::new_hle())
+    }
+}
+
 pub(crate) fn run(options: PlayOptions) -> Result<()> {
-    let firmware = hyperscanemu_core::firmware::load(&options.system_dir)?;
     let disc = load_disc(&options.media)?;
-    let mut emulator = Emulator::new(firmware);
+    let mut emulator = new_emulator(&options.system_dir, options.lle_boot)?;
     emulator.attach_disc(disc);
+    if let Some(path) = options.card.as_deref() {
+        let bytes =
+            std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+        let card = hyperscanemu_core::CardImage::from_bytes(&bytes)
+            .with_context(|| format!("{} is not a 120-byte card image", path.display()))?;
+        emulator.insert_card(card);
+    }
+    if emulator.boot_mode() == hyperscanemu_core::BootMode::Hle {
+        emulator.boot_hle()?;
+    }
 
     if options.headless || options.screenshot.is_some() || options.output.is_some() {
         let frames = options
@@ -102,6 +121,7 @@ fn run_window(mut emulator: Emulator, options: &PlayOptions) -> Result<()> {
         }
     };
     let mut paused = false;
+    let mut ejected_card = None;
     let mut title_timer = Instant::now();
     let mut title_frames = 0_u64;
 
@@ -117,15 +137,27 @@ fn run_window(mut emulator: Emulator, options: &PlayOptions) -> Result<()> {
             }
         }
         if window.is_key_down(Key::LeftCtrl) && window.is_key_pressed(Key::R, KeyRepeat::No) {
-            emulator.reset();
+            if let Err(error) = emulator.reset() {
+                eprintln!("reset failed: {error}");
+            }
             if let Some(audio) = &audio {
                 audio.clear();
             }
         }
+        if window.is_key_pressed(Key::F8, KeyRepeat::No) {
+            if let Some(card) = ejected_card.take() {
+                emulator.insert_card(card);
+                eprintln!("inserted RFID card");
+            } else if let Some(card) = emulator.eject_card() {
+                ejected_card = Some(card);
+                eprintln!("ejected RFID card");
+            }
+        }
         if !paused {
             emulator.set_input(crate::input::poll(&window));
-            emulator.run_frame()?;
-            title_frames += 1;
+            let previous_frame = emulator.frame_index();
+            emulator.run_frontend_frame()?;
+            title_frames += emulator.frame_index().wrapping_sub(previous_frame);
             if let Some(audio) = &audio {
                 audio.submit(emulator.audio_samples());
             }
@@ -149,6 +181,16 @@ fn run_window(mut emulator: Emulator, options: &PlayOptions) -> Result<()> {
             window.set_title(&format!("{base_title} - {fps:.1} FPS"));
             title_frames = 0;
             title_timer = Instant::now();
+        }
+    }
+    // RFID saves: write the card image back when the guest changed it.
+    if let Some(path) = options.card.as_deref() {
+        if let Some(card) = emulator.card().or(ejected_card.as_ref()) {
+            if card.is_dirty() {
+                std::fs::write(path, card.bytes())
+                    .with_context(|| format!("failed to write {}", path.display()))?;
+                eprintln!("saved card to {}", path.display());
+            }
         }
     }
     Ok(())

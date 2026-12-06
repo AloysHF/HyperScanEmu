@@ -7,9 +7,8 @@ linked against the `EmulatorJS/RetroArch` fork, and packaged as the
 `<core>-wasm.data` bundles that an EmulatorJS page loads at runtime.
 
 The project site ships a ready-to-use player at
-<https://AloysHF.github.io/HyperScanEmu/play.html>: visitors pick firmware and a
-disc image from their own machine, and both run from blob URLs, so nothing is
-uploaded and the site does not host any firmware or game data.
+<https://AloysHF.github.io/HyperScanEmu/play.html>. Select a disc image
+to boot it through HLE using a local blob URL.
 
 ## What you get
 
@@ -52,7 +51,7 @@ data/
 ├── emulator.min.css
 ├── compression/
 │   ├── extract7z.js       # extracts the core .data archive
-│   └── extractzip.js      # extracts ZIP content and firmware
+│   └── extractzip.js      # extracts ZIP content
 ├── localization/          # optional, e.g. zh-CN.json
 └── cores/
     ├── hyperscanemu-wasm.data
@@ -79,61 +78,16 @@ release (≥ 4.2.3) and keep this `cores/` directory.
   EJS_gameName = discFile.name;
   EJS_pathtodata = "data/";
   EJS_startOnLoaded = false;
-  EJS_ready = function () {
-    // Replace the BIOS step: see "Firmware" below.
-    var emulator = window.EJS_emulator;
-    emulator.downloadBios = function () {
-      return readFirmware(emulator, firmwareZip);
-    };
-  };
 </script>
 <script src="data/loader.js"></script>
 ```
 
-`site/play.html` in this repository is a complete example, including the
-`readFirmware` and `writeFirmwareEntry` helpers.
+`site/play.html` in this repository is a complete example.
 
 When the game comes from a blob URL, EmulatorJS writes it into the wasm
 filesystem under `EJS_gameName`. Set that to the original file name, extension
 included (for example `game.bin` or `game.zip`), otherwise the frontend cannot
 infer the content type and the core receives an unknown path.
-
-### Firmware
-
-The HyperScan requires two legally dumped firmware images:
-
-| File | Size |
-|------|------|
-| `hyperscanemu/spg290.bin` | 32768 bytes (SPG290 internal ROM) |
-| `hyperscanemu/hyperscan.bin` | 1048576 bytes (HyperScan BIOS) |
-
-EmulatorJS cannot install files into a RetroArch system directory. Instead the
-player writes the firmware archive into the root of the wasm filesystem,
-keeping the archive's directory entries. Package both images under a
-`hyperscanemu/` folder:
-
-```
-hyperscan-firmware.zip
-  hyperscanemu/
-    spg290.bin
-    hyperscan.bin
-```
-
-EmulatorJS 4.2.x writes every BIOS archive entry to the content directory
-under its bare file name, which drops the `hyperscanemu/` folder and leaves the
-core unable to find the ROMs. The player therefore replaces
-`EJS_emulator.downloadBios` on the `ready` event and writes each entry at
-`/<archive path>` with `EJS_COMPRESSION` and the wasm `FS` API, so the archive
-layout is what the core sees.
-
-The Emscripten build treats `/` as the system directory, so the archive lands
-exactly where the core expects it. Folder and file names are case-sensitive.
-Outside the browser the same core reads `<system>/hyperscanemu/` from
-`RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY`, so one layout serves RetroArch,
-RetroDroid and EmulatorJS.
-
-Firmware is copyrighted and is neither distributed with this repository nor
-required by the site.
 
 ### Content
 
@@ -186,8 +140,9 @@ by EmulatorJS.
 ## Saves
 
 Save states use the same versioned `HSEM` envelope as the native builds, so
-EmulatorJS's save buttons are enabled by `"save": true` in `core.json`. The
-core does not expose battery-backed card storage.
+EmulatorJS's save buttons are enabled by `"save": true` in `core.json`. For
+RFID, import or export a 120-byte `.srm` image through the save-file controls.
+Player one's RetroPad L3 button ejects or reinserts the selected card.
 
 ## Building the bundle
 

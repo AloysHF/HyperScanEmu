@@ -1,6 +1,8 @@
+use std::fmt::Write as _;
+
 use crate::{
-    video::rgb565_to_xrgb8888, CardImage, DiscImage, EmulatorError, Firmware, InputState,
-    Spg290Devices,
+    video::rgb565_to_xrgb8888, BiosActivity, CardImage, DiscImage, EmulatorError, FetchEvent,
+    Firmware, InputState, Spg290Devices,
 };
 
 pub const ADDRESS_MASK: u32 = 0x1fff_ffff;
@@ -22,23 +24,53 @@ pub enum BootSource {
     ExternalRom,
 }
 
+/// Firmware fingerprint reported when no firmware is loaded (HLE boot).
+pub const HLE_FIRMWARE_FINGERPRINT: u64 = 0;
+
 #[derive(Debug, Clone)]
 pub struct Bus {
     dram: Box<[u8]>,
     internal_sram: Box<[u8]>,
-    firmware: Firmware,
+    firmware: Option<Firmware>,
     boot_source: BootSource,
     devices: Spg290Devices,
+    bios_trace: BiosActivity,
+    handoff_dram: Option<Vec<u8>>,
+    execution_pc: u32,
+    /// Set by any device-register write until the emulator polls it; the
+    /// idle-loop fast-forward refuses to skip write loops.
+    mmio_write_activity: bool,
+    events_dirty: bool,
+    frame_sequence: u64,
+    /// Last GPIO output value, for the card-line edge trace.
+    gpio_output_prev: u32,
 }
 
 impl Bus {
     pub fn new(firmware: Firmware) -> Self {
+        Self::with_firmware(Some(firmware))
+    }
+
+    /// Bus without firmware for the HLE boot path. Reads of either firmware
+    /// ROM window fault.
+    pub fn new_hle() -> Self {
+        Self::with_firmware(None)
+    }
+
+    fn with_firmware(firmware: Option<Firmware>) -> Self {
         Self {
             dram: vec![0; DRAM_SIZE].into_boxed_slice(),
             internal_sram: vec![0; INTERNAL_SRAM_SIZE].into_boxed_slice(),
             firmware,
             boot_source: BootSource::ExternalRom,
             devices: Spg290Devices::new(),
+            bios_trace: BiosActivity::new(),
+            handoff_dram: None,
+            execution_pc: 0,
+            mmio_write_activity: false,
+            events_dirty: true,
+            frame_sequence: 0,
+            gpio_output_prev: 0,
         }
     }
 
@@ -47,6 +79,11 @@ impl Bus {
         self.internal_sram.fill(0);
         self.boot_source = BootSource::ExternalRom;
         self.devices.reset();
+        self.mmio_write_activity = false;
+        self.events_dirty = true;
+        self.frame_sequence = 0;
+        self.gpio_output_prev = 0;
+        self.bios_trace = BiosActivity::new();
     }
 
     pub fn boot_source(&self) -> BootSource {
@@ -60,16 +97,45 @@ impl Bus {
     pub fn read_u8(&self, address: u32) -> Result<u8, EmulatorError> {
         let address = address & ADDRESS_MASK;
         match address {
-            0..=DRAM_END => Ok(self.dram[address as usize % DRAM_SIZE]),
+            0..=DRAM_END => {
+                let value = self.dram[address as usize % DRAM_SIZE];
+                if self.bios_trace.is_enabled() {
+                    if (crate::RESIDENT_DATA_START..crate::RESIDENT_DATA_END).contains(&address) {
+                        self.bios_trace
+                            .note_resident_data_read(self.execution_pc, address, value);
+                    }
+                    if (0x0025_c800..0x0025_d000).contains(&address) {
+                        static MOVR: std::sync::atomic::AtomicU32 =
+                            std::sync::atomic::AtomicU32::new(0);
+                        let n = MOVR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n < 10 || n.is_multiple_of(500) {
+                            eprintln!(
+                                "[mov-r] n={n} addr={address:06x} pc={:08x}",
+                                self.execution_pc
+                            );
+                        }
+                    }
+                }
+                Ok(value)
+            }
             MMIO_START..=MMIO_END => {
                 let shift = (address & 3) * 8;
-                Ok((self.devices.read_u32(address & !3)? >> shift) as u8)
+                let value = (self.devices.read_u32(address & !3)? >> shift) as u8;
+                if self.bios_trace.is_enabled() {
+                    self.bios_trace.note_mmio_read(address & !3, value);
+                }
+                Ok(value)
             }
             INTERNAL_SRAM_START..=0x0a00_3fff => {
                 Ok(self.internal_sram[(address - INTERNAL_SRAM_START) as usize])
             }
             INTERNAL_ROM_START..=0x0b00_7fff => {
-                Ok(self.firmware.internal_rom()[(address - INTERNAL_ROM_START) as usize])
+                self.bios_trace.note_rom_byte_read(address);
+                let firmware = self
+                    .firmware
+                    .as_ref()
+                    .ok_or_else(|| memory_fault("read", address, 1))?;
+                Ok(firmware.internal_rom()[(address - INTERNAL_ROM_START) as usize])
             }
             EXTERNAL_ROM_START..=EXTERNAL_ROM_END => self.read_external_window(address),
             _ => Err(memory_fault("read", address, 1)),
@@ -86,7 +152,11 @@ impl Bus {
         ensure_aligned(address, 4, "read")?;
         let masked = address & ADDRESS_MASK;
         if (MMIO_START..=MMIO_END).contains(&masked) {
-            return self.devices.read_u32(masked);
+            let value = self.devices.read_u32(masked)?;
+            if self.bios_trace.is_enabled() {
+                self.bios_trace.note_mmio_read(masked, 0);
+            }
+            return Ok(value);
         }
         let bytes = [
             self.read_u8(address)?,
@@ -99,15 +169,23 @@ impl Bus {
 
     pub fn write_u8(&mut self, address: u32, value: u8) -> Result<(), EmulatorError> {
         let address = address & ADDRESS_MASK;
+        if address == 0x0818_001c && self.bios_trace.is_enabled() {
+            eprintln!("[sd-watch] write {value:02x} pc={:08x}", self.execution_pc);
+        }
         if (MMIO_START..=MMIO_END).contains(&address) {
             let aligned = address & !3;
             let shift = (address & 3) * 8;
             let mask = 0xff_u32 << shift;
-            let current = self.devices.read_u32(aligned)?;
-            return self.write_mmio_u32(aligned, (current & !mask) | (u32::from(value) << shift));
+            let value =
+                self.devices
+                    .subword_write_value(aligned, mask, u32::from(value) << shift)?;
+            return self.write_mmio_u32(aligned, value);
         }
         match address {
             0..=DRAM_END => {
+                if self.bios_trace.is_enabled() {
+                    self.trace_dram_write(address, value);
+                }
                 self.dram[address as usize % DRAM_SIZE] = value;
                 Ok(())
             }
@@ -119,6 +197,60 @@ impl Bus {
         }
     }
 
+    fn trace_dram_write(&self, address: u32, value: u8) {
+        if address == 0x0015_1828
+            || address == 0x0004_1720
+            || address == 0x0004_12a8
+            || (0x0004_7600..0x0004_7800).contains(&address)
+            || (0x0015_0d00..0x0015_0e80).contains(&address)
+        {
+            eprintln!(
+                "[watch] write {:02x} at {address:06x} pc={:08x}",
+                value, self.execution_pc
+            );
+        }
+        if (0x0004_2c40..0x0004_2c70).contains(&address) {
+            static TR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = TR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 30 || n.is_multiple_of(5000) {
+                eprintln!(
+                    "[timer-r] n={n} addr={address:06x} val={value:02x} pc={:08x}",
+                    self.execution_pc
+                );
+            }
+        }
+        if (0x002f_8b00..0x002f_a000).contains(&address) {
+            static SP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = SP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 8 || n.is_multiple_of(20000) {
+                eprintln!(
+                    "[sprpat-w] n={n} addr={address:06x} pc={:08x}",
+                    self.execution_pc
+                );
+            }
+        }
+        if (0x0023_7000..0x0023_9000).contains(&address) {
+            static LW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = LW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 8 || n.is_multiple_of(50000) {
+                eprintln!(
+                    "[layer0-w] n={n} addr={address:06x} pc={:08x}",
+                    self.execution_pc
+                );
+            }
+        }
+        if (0x00ac_5000..0x00ac_6000).contains(&address) {
+            static VWRITES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = VWRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 8 || n.is_multiple_of(20000) {
+                eprintln!(
+                    "[vwrite] n={n} addr={address:06x} pc={:08x}",
+                    self.execution_pc
+                );
+            }
+        }
+    }
+
     pub fn write_u16(&mut self, address: u32, value: u16) -> Result<(), EmulatorError> {
         ensure_aligned(address, 2, "write")?;
         let masked = address & ADDRESS_MASK;
@@ -126,8 +258,10 @@ impl Bus {
             let aligned = masked & !3;
             let shift = (masked & 2) * 8;
             let mask = 0xffff_u32 << shift;
-            let current = self.devices.read_u32(aligned)?;
-            return self.write_mmio_u32(aligned, (current & !mask) | (u32::from(value) << shift));
+            let value =
+                self.devices
+                    .subword_write_value(aligned, mask, u32::from(value) << shift)?;
+            return self.write_mmio_u32(aligned, value);
         }
         let bytes = value.to_le_bytes();
         self.write_u8(address, bytes[0])?;
@@ -138,6 +272,28 @@ impl Bus {
         ensure_aligned(address, 4, "write")?;
         let masked = address & ADDRESS_MASK;
         if (MMIO_START..=MMIO_END).contains(&masked) {
+            if self.bios_trace.is_enabled() && masked >= 0x0801_1000 {
+                static PAL_WRITES: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                let n = PAL_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 4000000 {
+                    eprintln!(
+                        "[pal-w] n={n} addr={masked:06x} val={value:08x} pc={:08x}",
+                        self.execution_pc
+                    );
+                }
+            }
+            if masked == 0x0801_0008 && self.bios_trace.is_enabled() {
+                static SPRITE_WRITES: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                let n = SPRITE_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 6 {
+                    eprintln!(
+                        "[sprite-w] n={n} value={value:08x} pc={:08x}",
+                        self.execution_pc
+                    );
+                }
+            }
             return self.write_mmio_u32(masked, value);
         }
         let bytes = value.to_le_bytes();
@@ -148,10 +304,41 @@ impl Bus {
     }
 
     pub fn firmware_fingerprint(&self) -> u64 {
-        self.firmware.fingerprint()
+        self.firmware
+            .as_ref()
+            .map_or(HLE_FIRMWARE_FINGERPRINT, Firmware::fingerprint)
+    }
+
+    /// Copy bytes into guest DRAM at `address`, as the firmware loader does.
+    pub fn load_dram(&mut self, address: u32, bytes: &[u8]) -> Result<(), EmulatorError> {
+        let offset = (address & ADDRESS_MASK) as usize % DRAM_SIZE;
+        if offset + bytes.len() > DRAM_SIZE {
+            return Err(EmulatorError::InvalidDisc(
+                "the game image does not fit in the DRAM load window",
+            ));
+        }
+        self.dram[offset..offset + bytes.len()].copy_from_slice(bytes);
+        Ok(())
     }
 
     fn write_mmio_u32(&mut self, address: u32, value: u32) -> Result<(), EmulatorError> {
+        self.mmio_write_activity = true;
+        self.events_dirty = true;
+        if self.bios_trace.service_trace() && address == 0x0820_0024 {
+            // Card reader line (GPIO bit 1): log transitions with the guest
+            // PC so LLE runs correlate card transactions with firmware code.
+            if (value ^ self.gpio_output_prev) & 2 != 0 {
+                static EDGES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let edge = EDGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if edge < 256 || edge.is_multiple_of(256) {
+                    eprintln!(
+                        "[gpio1-w] n={edge} val={value:08x} pc={:08x}",
+                        self.execution_pc
+                    );
+                }
+            }
+            self.gpio_output_prev = value;
+        }
         self.devices.write_u32(address, value)?;
         if self.devices.external_rom_selected() {
             self.boot_source = BootSource::ExternalRom;
@@ -159,12 +346,61 @@ impl Bus {
         Ok(())
     }
 
+    /// Read a 16-bit sample word for the SPU voice mixers. Only guest DRAM is
+    /// mapped here: voice sample banks live in DRAM, and any other region reads
+    /// as zero rather than triggering MMIO side effects from the mixer.
+    fn read_dram_sample(dram: &[u8], address: u32) -> u16 {
+        let masked = address & ADDRESS_MASK;
+        if masked <= DRAM_END {
+            let index = (masked % DRAM_SIZE as u32) as usize;
+            if index + 2 <= dram.len() {
+                return u16::from_le_bytes([dram[index], dram[index + 1]]);
+            }
+        }
+        0
+    }
+
+    /// Advance the machine by `cpu_cycles` of emulated time. Peripheral
+    /// events registered in the scheduler chunk the window at their due
+    /// moments, so every discrete device event fires inside the segment that
+    /// ends on it; the idle-loop fast-forward reaches events through this
+    /// same path.
     pub fn tick(&mut self, cpu_cycles: u64) -> Result<(), EmulatorError> {
-        self.devices.tick(cpu_cycles)?;
+        let mut remaining = cpu_cycles;
+        self.refresh_events();
+        while remaining > 0 {
+            let now = self.devices.scheduler_now();
+            let horizon = now + remaining;
+            let boundary = match self.devices.scheduler_next_due() {
+                Some(due) if due <= horizon => due,
+                _ => horizon,
+            };
+            let step = (boundary - now).max(1).min(remaining);
+            self.devices.tick(step)?;
+            self.devices.advance_scheduler(step);
+            let fired = self.devices.pop_due_events();
+            remaining -= step;
+            if !fired.is_empty() {
+                if fired.contains(&crate::sched::SchedEvent::FrameEnd) {
+                    self.frame_sequence = self.frame_sequence.wrapping_add(1);
+                }
+                // The owning device applied its callback inside the segment;
+                // re-register recurring and derived next events.
+                self.devices.rebuild_events();
+            }
+        }
         while let Some(request) = self.devices.take_audio_dma_request() {
             let left = self.read_u16(request.left_address)?;
             let right = self.read_u16(request.right_address)?;
             self.devices.complete_audio_dma(left, right);
+        }
+        // Hardware voices fetch sample data from guest DRAM, so the mixing
+        // runs here where the memory is reachable.
+        let dram = &self.dram;
+        if self.devices.render_spu_voices(cpu_cycles, &mut |address| {
+            Self::read_dram_sample(dram, address)
+        }) {
+            self.devices.raise_spu_interrupt();
         }
         Ok(())
     }
@@ -173,20 +409,60 @@ impl Bus {
         self.devices.take_pending_interrupts()
     }
 
+    pub(crate) fn active_interrupts(&self) -> u64 {
+        self.devices.active_interrupts()
+    }
+
     pub fn set_input(&mut self, input: InputState) {
         self.devices.set_input(input);
+    }
+
+    pub(crate) fn input(&self) -> InputState {
+        self.devices.input()
+    }
+
+    /// Whether a card image is inserted.
+    pub(crate) fn card_inserted(&self) -> bool {
+        self.devices.card_inserted()
+    }
+
+    /// Reset the card protocol state.
+    pub(crate) fn reset_card_protocol(&mut self) {
+        self.devices.reset_card_protocol();
+    }
+
+    /// Run one card protocol transaction.
+    pub(crate) fn card_transact(&mut self, command: &[u8]) -> Vec<u8> {
+        self.devices.card_transact(command)
     }
 
     pub fn insert_card(&mut self, card: CardImage) -> Option<CardImage> {
         self.devices.insert_card(card)
     }
 
+    pub(crate) fn card(&self) -> Option<&CardImage> {
+        self.devices.card()
+    }
+
     pub fn eject_card(&mut self) -> Option<CardImage> {
         self.devices.eject_card()
     }
 
+    /// Initialize the CD servo to the firmware's post-identification state.
+    pub fn initialize_cd_servo(&mut self, state: crate::CdServoState) {
+        self.devices.set_cd_servo_state(state);
+        self.events_dirty = true;
+    }
+
+    pub(crate) fn initialize_cd_handoff(&mut self, program_lba: u32, program_sectors: u32) {
+        self.devices
+            .initialize_cd_handoff(program_lba, program_sectors);
+        self.events_dirty = true;
+    }
+
     pub fn set_disc(&mut self, disc: Option<&DiscImage>) {
         self.devices.set_disc(disc.map(DiscImage::sector_count));
+        self.events_dirty = true;
     }
 
     pub fn cd_command_trace(&self) -> Vec<crate::CdCommandTrace> {
@@ -194,6 +470,7 @@ impl Bus {
     }
 
     pub(crate) fn set_execution_context(&mut self, pc: u32, link: u32) {
+        self.execution_pc = pc & ADDRESS_MASK;
         self.devices.set_execution_context(pc, link);
     }
 
@@ -201,9 +478,138 @@ impl Bus {
         self.devices.cd_servo_state()
     }
 
+    /// Feed one instruction fetch into the firmware activity trace.
+    pub fn begin_bios_fetch(&mut self, fetch_word: u32, cycles: u64) -> FetchEvent {
+        self.bios_trace.note_fetch(fetch_word, cycles)
+    }
+
+    /// Whether per-call service register dumps should be printed.
+    pub fn bios_trace_service_logging(&self) -> bool {
+        self.bios_trace.service_trace()
+    }
+
+    /// Close the instruction fetch opened by [`Bus::begin_bios_fetch`].
+    pub fn end_bios_fetch(&mut self) {
+        self.bios_trace.end_fetch();
+    }
+
+    /// End-of-run firmware activity summary, `None` while tracing is disabled.
+    pub fn bios_activity_summary(&self) -> Option<String> {
+        self.bios_trace.summary()
+    }
+
+    /// Capture a copy of DRAM at the BIOS-to-game handoff for offline
+    /// analysis. Only meaningful while the trace is enabled.
+    pub fn capture_handoff_dram(&mut self) {
+        if self.bios_trace.is_enabled() {
+            self.handoff_dram = Some(self.dram.to_vec());
+        }
+    }
+
+    /// Take the captured handoff DRAM image, if any.
+    pub fn take_handoff_dram(&mut self) -> Option<Vec<u8>> {
+        self.handoff_dram.take()
+    }
+
+    /// Copy of the current DRAM contents for end-of-run diagnostics.
+    pub fn dram_contents(&self) -> Vec<u8> {
+        self.dram.to_vec()
+    }
+
+    /// First-read samples of the resident data area for the diff oracle.
+    pub fn resident_data_samples(&self) -> Vec<((u32, u32), u8)> {
+        self.bios_trace.resident_data_samples()
+    }
+
+    /// Top polled MMIO addresses (poll profiling).
+    pub fn mmio_read_summary(&self) -> Vec<(u32, u64)> {
+        self.bios_trace.mmio_read_summary()
+    }
+
+    /// Append bus-visible state (boot source, MMIO registers, DRAM page
+    /// occupancy) to a handoff snapshot dump.
+    pub fn append_handoff_snapshot(&self, text: &mut String) {
+        const HANDOFF_DRAM_RANGE_CAP: usize = 64;
+        let _ = writeln!(text, "  boot source: {:?}", self.boot_source);
+
+        let mut ranges = Vec::from([
+            ("PPU registers", 0x0801_0000, 0x0801_00ff),
+            ("SPU registers", 0x0805_0000, 0x0805_00ff),
+            ("CD servo", 0x0806_0000, 0x0806_00ff),
+            ("MIU", 0x0807_000c, 0x0807_01fc),
+            ("Buffer control", 0x0809_0000, 0x0809_00fc),
+            ("Interrupt controller", 0x080a_0000, 0x080a_0024),
+            ("I2C", 0x0813_0020, 0x0813_0038),
+            ("UART", 0x0815_0000, 0x0815_0010),
+            ("System config", 0x0820_0000, 0x0820_0114),
+            ("Clock registers", 0x0821_0000, 0x0821_0114),
+            ("MIU extended", 0x0823_0000, 0x0823_0064),
+        ]);
+        const TIMER_NAMES: [&str; 6] = [
+            "Timer 0", "Timer 1", "Timer 2", "Timer 3", "Timer 4", "Timer 5",
+        ];
+        for (block, name) in TIMER_NAMES.iter().enumerate() {
+            let base = 0x0816_0000 + (block as u32) * 0x1000;
+            ranges.push((name, base, base + 0x40));
+        }
+
+        for (name, start, end) in ranges {
+            let _ = writeln!(text, "  {name} {start:08x}-{end:08x}:");
+            let mut line = String::new();
+            let mut words = 0;
+            for address in (start..=end).step_by(4) {
+                let value = match self.devices.read_u32(address) {
+                    Ok(value) => format!("{value:08x}"),
+                    Err(_) => "????????".to_string(),
+                };
+                let _ = write!(line, " {address:08x}={value}");
+                words += 1;
+                if words % 4 == 0 {
+                    let _ = writeln!(text, "   {line}");
+                    line.clear();
+                }
+            }
+            if !line.is_empty() {
+                let _ = writeln!(text, "   {line}");
+            }
+        }
+
+        let mut page_ranges: Vec<(u32, u32)> = Vec::new();
+        const PAGE: usize = 4096;
+        for page in 0..DRAM_SIZE / PAGE {
+            let start = page * PAGE;
+            let end = start + PAGE;
+            if self.dram[start..end].iter().any(|byte| *byte != 0) {
+                match page_ranges.last_mut() {
+                    Some(range) if range.1 == start as u32 => range.1 = end as u32,
+                    _ => page_ranges.push((start as u32, end as u32)),
+                }
+            }
+        }
+        let total = page_ranges.len();
+        page_ranges.truncate(HANDOFF_DRAM_RANGE_CAP);
+        let _ = writeln!(
+            text,
+            "  dram non-zero page ranges ({total} total, up to {HANDOFF_DRAM_RANGE_CAP} shown): {page_ranges:?}"
+        );
+    }
+
     pub fn service_cd(&mut self, disc: &DiscImage) -> Result<(), EmulatorError> {
         while let Some(request) = self.devices.take_cd_dma_request() {
-            let sector = disc.read_raw_sector(request.lba)?;
+            // Reads past the program area land in the lead-out track,
+            // whose sectors are zero-filled; the image itself ends there.
+            static ZERO_SECTOR: [u8; 2352] = [0; 2352];
+            let sector: &[u8] = match disc.read_raw_sector(request.lba) {
+                Ok(sector) => sector,
+                Err(EmulatorError::DiscSectorOutOfRange { .. }) => &ZERO_SECTOR,
+                Err(error) => return Err(error),
+            };
+            if self.bios_trace.is_enabled() && request.buffer_pointer < crate::GAME_ENTRY_PHYSICAL {
+                eprintln!(
+                    "[cd-dma] low-destination load: lba {} -> {:08x}, {} sector(s)",
+                    request.lba, request.buffer_pointer, request.sector_size
+                );
+            }
             let mut pointer = request.buffer_pointer;
             for index in 0..request.sector_size {
                 let byte = sector.get(index).copied().unwrap_or(0);
@@ -216,6 +622,38 @@ impl Bus {
             self.devices.complete_cd_dma(pointer);
         }
         Ok(())
+    }
+
+    /// Whether a device-register write happened since the last poll; the
+    /// idle-loop fast-forward uses this to refuse skipping write loops.
+    pub fn take_mmio_write_activity(&mut self) -> bool {
+        std::mem::take(&mut self.mmio_write_activity)
+    }
+
+    /// Cycles until the next registered peripheral event, re-reading live
+    /// device state into the scheduler registry first. The idle-loop
+    /// fast-forward advances by this through the normal tick path.
+    pub fn cycles_until_next_event(&mut self) -> Option<u64> {
+        self.refresh_events();
+        let now = self.devices.scheduler_now();
+        self.devices
+            .scheduler_next_due()
+            .map(|due| due.saturating_sub(now))
+    }
+
+    fn refresh_events(&mut self) {
+        if self.events_dirty {
+            self.devices.rebuild_events();
+            self.events_dirty = false;
+        }
+    }
+
+    pub(crate) fn elapsed_cycles(&self) -> u64 {
+        self.devices.scheduler_now()
+    }
+
+    pub(crate) fn frame_sequence(&self) -> u64 {
+        self.frame_sequence
     }
 
     pub fn cycles_until_frame_end(&self) -> u64 {
@@ -515,13 +953,19 @@ impl Bus {
     }
 
     fn read_external_window(&self, address: u32) -> Result<u8, EmulatorError> {
+        let firmware = self
+            .firmware
+            .as_ref()
+            .ok_or_else(|| memory_fault("read", address, 1))?;
         if self.boot_source == BootSource::InternalRom && address >= BOOT_WINDOW_START {
+            let rom = firmware.internal_rom();
             let offset = (address - BOOT_WINDOW_START) as usize;
-            return Ok(self.firmware.internal_rom()[offset % self.firmware.internal_rom().len()]);
+            return Ok(rom[offset % rom.len()]);
         }
 
+        let rom = firmware.bios_rom();
         let offset = (address - EXTERNAL_ROM_START) as usize;
-        Ok(self.firmware.bios_rom()[offset % self.firmware.bios_rom().len()])
+        Ok(rom[offset % rom.len()])
     }
 }
 
@@ -568,6 +1012,8 @@ fn apply_frame_fade(output: &mut [u32], fade: u8) {
 impl Bus {
     pub(crate) const STATE_SIZE: usize =
         DRAM_SIZE + INTERNAL_SRAM_SIZE + 1 + Spg290Devices::STATE_SIZE;
+    pub(crate) const LEGACY_STATE_SIZE: usize =
+        DRAM_SIZE + INTERNAL_SRAM_SIZE + 1 + Spg290Devices::LEGACY_STATE_SIZE;
 
     /// Save the guest-visible memory and peripherals. The firmware is not part
     /// of the state; the caller validates its fingerprint before restoring.
@@ -584,6 +1030,7 @@ impl Bus {
     pub(crate) fn load_state(
         &mut self,
         reader: &mut crate::state::StateReader,
+        legacy: bool,
     ) -> Result<(), EmulatorError> {
         self.dram.copy_from_slice(reader.byte_slot(DRAM_SIZE)?);
         self.internal_sram
@@ -597,7 +1044,10 @@ impl Bus {
                 ))
             }
         };
-        self.devices.load_state(reader)?;
+        self.devices.load_state(reader, legacy)?;
+        self.events_dirty = true;
+        self.mmio_write_activity = false;
+        self.frame_sequence = 0;
         Ok(())
     }
 }
@@ -663,6 +1113,42 @@ mod tests {
     }
 
     #[test]
+    fn scheduler_chunks_produce_the_same_timer_raise_as_one_segment() {
+        // Configure timer 0 to wrap at a known point, then verify that a
+        // single big tick and two chunked ticks deliver the identical
+        // interrupt at the identical time (the scheduler path invariant).
+        let build = || {
+            let mut bus = test_bus();
+            bus.write_u32(0x0821_00e4, 0).unwrap(); // fast peripheral clock
+            bus.write_u32(0x0816_0008, 0).unwrap(); // preload 0
+            bus.write_u32(0x0816_000c, 0).unwrap(); // compare
+            bus.write_u32(0x0816_0004, 0).unwrap(); // mode 0
+            bus.write_u32(0x0821_006c, 3).unwrap(); // gate 0 on + reset counter
+            bus.write_u32(0x0816_0000, (1 << 31) | (1 << 27)).unwrap();
+            bus
+        };
+
+        let cycles_to_wrap = (u64::from(u16::MAX) + 1) * 4;
+        let mut single = build();
+        single.tick(cycles_to_wrap - 10).unwrap();
+        single.tick(10).unwrap();
+        let single_pending = single.take_pending_interrupts();
+
+        let mut chunked = build();
+        chunked.tick(cycles_to_wrap - 10).unwrap();
+        chunked.tick(5).unwrap();
+        chunked.tick(5).unwrap();
+        let chunked_pending = chunked.take_pending_interrupts();
+
+        assert_eq!(
+            single_pending & (1_u64 << 56),
+            1_u64 << 56,
+            "the wrap raised the timer IRQ"
+        );
+        assert_eq!(single_pending, chunked_pending);
+    }
+
+    #[test]
     fn dram_is_little_endian_and_mirrored() {
         let mut bus = test_bus();
         bus.write_u32(0x0000_0100, 0x4433_2211).unwrap();
@@ -714,6 +1200,22 @@ mod tests {
     }
 
     #[test]
+    fn spu_fiq_status_subword_acknowledges_only_selected_bits() {
+        let mut bus = test_bus();
+        bus.write_u16(0, 0xffff).unwrap();
+        bus.write_u32(0x0805_0004, 0x4000).unwrap();
+        bus.write_u32(0x0805_0800, 0x10000).unwrap();
+        bus.write_u32(0x0805_1000, 1).unwrap();
+        bus.tick(crate::CPU_CLOCK_HZ / 1000).unwrap();
+
+        bus.write_u16(0x0805_100e, 0xffff).unwrap();
+        bus.write_u8(0x0805_100d, 0xff).unwrap();
+        assert_eq!(bus.read_u32(0x0805_100c).unwrap(), 1);
+        bus.write_u8(0x0805_100c, 1).unwrap();
+        assert_eq!(bus.read_u32(0x0805_100c).unwrap(), 0);
+    }
+
+    #[test]
     fn rejects_rom_writes_unmapped_access_and_misalignment() {
         let mut bus = test_bus();
 
@@ -759,6 +1261,8 @@ mod tests {
         bus.write_u32(0x0806_006c, RAW_SECTOR_SIZE as u32).unwrap();
         bus.write_u32(0x0806_0044, 0).unwrap();
 
+        // The seek delay (~100 ms) passes, then one sector period delivers.
+        bus.tick(CPU_CLOCK_HZ / 5).unwrap();
         bus.tick(CPU_CLOCK_HZ / 75).unwrap();
         bus.service_cd(&disc).unwrap();
 
@@ -783,6 +1287,8 @@ mod tests {
             .unwrap();
         bus.write_u32(0x0806_0044, 0).unwrap();
 
+        // The seek delay (~100 ms) passes, then one sector period delivers.
+        bus.tick(CPU_CLOCK_HZ / 5).unwrap();
         bus.tick(CPU_CLOCK_HZ / 75).unwrap();
         bus.service_cd(&disc).unwrap();
 
@@ -820,9 +1326,13 @@ mod tests {
         bus.write_u32(0x0805_1084, 0).unwrap();
         bus.write_u32(0x0805_1064, 1_223).unwrap();
         bus.write_u32(0x0805_1088, 0x4007).unwrap();
-        bus.write_u32(0x0805_1034, 0x1003).unwrap();
+        // Control flags keep bit 12 (soft channel) set and VolSel bits 7:6
+        // at 3 so the mixer passes this frame through unscaled.
+        bus.write_u32(0x0805_1034, 0x10c3).unwrap();
 
-        bus.tick(2_448).unwrap();
+        // One DAC sample period plus one output-sample stride of CPU time:
+        // the DMA fetches the frame and the 44100 Hz mixer emits it.
+        bus.tick(2_449).unwrap();
         let mut samples = Vec::new();
         bus.drain_audio_samples(&mut samples);
 

@@ -4,6 +4,49 @@ HyperScan titles ship on CD (`MODE1/2352` BIN / single-track CUE / ZIP) and may
 use 120-byte RFID save cards. Firmware and media are never distributed with the
 emulator; results below are from legally dumped local images only.
 
+## Firmware-free HLE boot
+
+With both firmware files absent, the standalone emulator produced visible
+output from all eight tested disc revisions across five retail titles.
+
+| Title | Revision | Frames | Captured output |
+|---|---|---:|---|
+| Ben 10 | USE1 and USE2 | 1800 | Cartoon Network startup logo |
+| Interstellar Wrestling League | USE1 and USE2 | 1800 / 1500 | Startup graphics |
+| Marvel Heroes | USE2 | 1800 | HyperScan startup animation |
+| Spider-Man | USA | 1500 | HyperScan startup logo |
+| X-Men | USE and USE2 | 1800 / 2400 | Loading screen / main menu at 640×480 |
+
+The libretro core also ran IWL (USE2) for 300 frames with no system
+directory and successfully saved and restored its state.
+
+Longer 3600-frame standalone runs used one revision per title and
+scripted Start and Green button presses. Ben 10 and IWL displayed their
+main menus. Spider-Man displayed its loading screen, and Marvel Heroes
+and X-Men displayed opening graphics. All five produced nonzero
+44.1 kHz stereo PCM samples. Marvel Heroes and Spider-Man reached
+their main menus in 6500-frame runs. The video handoff fix restored
+the full X-Men menu at 640×480. In libretro, directional input
+changed the selected menu option in Ben 10 and IWL after restoring
+the same save state used for the no-input run. Confirm opened the
+controls page in IWL.
+
+Scripted controls were also tested with one disc revision per title.
+The RFID tests used synthetic character card images.
+
+| Title | Revision | Verified gameplay milestone |
+|---|---|---|
+| Ben 10 | USE2 | Episode Mode, first mission Robot Attack, movement and attacks after loading |
+| Interstellar Wrestling League | USE2 | Single Game card scan and arena selection, active bout, ejecting the character card, and resuming after the battle-mod scan |
+| Marvel Heroes | USE2 | Single-player card scan, first stage and combat; card data written and read on reinsertion |
+| Spider-Man | USA | New game, movement and web swinging to the Pizza Delivery prompt |
+| X-Men | USE2 | Quickfight card scan and active combat at 640×480 |
+
+These runs produced nonzero stereo PCM. Whole-game completion and audio
+fidelity against original hardware have yet to be measured.
+
+## Firmware (LLE) boot
+
 Each package was tested by running `scripts/batch-screenshots.ps1` (headless
 `--screenshot`) for **1800 frames** and classifying the captured PNG. This
 matrix records **boot progress**, not full gameplay certification. Title, menu,
@@ -88,7 +131,7 @@ Example reference commands:
 
 ```text
 hyperscanemu --system-dir <DIR> --trace 15000000
-hyperscanemu <media> --system-dir <DIR> --headless --frames 300 --output frame.ppm
+hyperscanemu <media> --lle-boot --system-dir <DIR> --headless --frames 300 --output frame.ppm
 ```
 
 Headless runs print UART, final PC, PPU/TVE controls, layer state, CD command

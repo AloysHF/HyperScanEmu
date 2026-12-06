@@ -184,7 +184,7 @@ foreach ($game in $games) {
         }
 
         $output = & $Binary $game.FullName `
-            --system-dir $SystemDir `
+            --lle-boot --system-dir $SystemDir `
             --screenshot $outPath --screenshot-frames $captureFrames 2>&1
         $exitCode = $LASTEXITCODE
         if ($exitCode -ne 0) {

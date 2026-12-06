@@ -35,16 +35,7 @@ Copy `hyperscanemu_libretro_ios.dylib` into `Payload/RetroArch.app/modules/`.
 2. Copy `hyperscanemu_libretro.info` into `assets/info/`
 3. Recompress the directory back to `assets.zip` and replace the original
 
-### 4. Install firmware and content
-
-Place in the frontend system directory used by RetroArch on device:
-
-```text
-<system>/hyperscanemu/spg290.bin       32768 bytes
-<system>/hyperscanemu/hyperscan.bin  1048576 bytes
-```
-
-Folder and file names are case-sensitive; no other location is searched.
+### 4. Load content
 
 Load a BIN / single-track CUE / ZIP disc package through **Load Content**. See
 [Game File Formats](Game-File-Formats.md) and [RetroArch Core](RetroArch-Core.md).
