@@ -132,7 +132,10 @@ The SPG2xx-style synthesizer sits alongside the FIFO and mixes with it at the
   volume and envelope scaling;
 - `CH_ENABLE` with SPG2xx stop-flag gating: a voice that ended naturally
   refuses to restart until the game clears its stop flag, the busy status
-  reads from `0x0805_103c`/`0x143c`, and a natural end raises the SPU FIQ;
+  reads from `0x0805_103c`/`0x143c`;
+- per-channel sample clocks latch status at `0x0805_100c`/`0x0805_140c`.
+  Writing ones clears the corresponding bits. Enabled channel bits at
+  `0x0805_1008`/`0x0805_1408` route the status to the shared SPU FIQ;
 - a unified output mixer applies the VolSel control (control-flag bits 7:6)
   and the master volume (`0x0805_1004`) to the summed voice and FIFO mix,
   with the FIFO frame held and decayed when the stream runs dry.

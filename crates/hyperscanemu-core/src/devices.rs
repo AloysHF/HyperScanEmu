@@ -1,5 +1,5 @@
 use crate::{
-    audio::{AudioDmaRequest, DacFifo, SpuVoices},
+    audio::{spu_voice_reg, AudioDmaRequest, DacFifo, SpuVoices},
     card::CardDevice,
     cdrom::{CdCommandTrace, CdDmaRequest, CdServo, CdServoState},
     sched::{EventScheduler, SchedEvent},
@@ -239,14 +239,41 @@ impl Spg290Devices {
         Err(unknown_mmio("read", address))
     }
 
+    pub(crate) fn subword_write_value(
+        &self,
+        address: u32,
+        lane_mask: u32,
+        value: u32,
+    ) -> Result<u32, EmulatorError> {
+        // Writing zero to an untouched FIQ status lane preserves its bits.
+        match address.wrapping_sub(SPU_BASE) {
+            spu_voice_reg::FIQ_STATUS | spu_voice_reg::FIQ_STATUS_HI => Ok(value),
+            _ => Ok((self.read_u32(address)? & !lane_mask) | value),
+        }
+    }
+
     pub fn write_u32(&mut self, address: u32, value: u32) -> Result<(), EmulatorError> {
         if self.audio.write(address, value).is_some() {
             self.ack_spu_interrupt();
             return Ok(());
         }
         if (SPU_BASE..=SPU_END).contains(&address) && address & 3 == 0 {
-            self.spu_registers[((address - SPU_BASE) / 4) as usize] = value;
-            self.spu_voices.write(address - SPU_BASE, value);
+            let offset = address - SPU_BASE;
+            let register = &mut self.spu_registers[(offset / 4) as usize];
+            *register = match offset {
+                spu_voice_reg::FIQ_ENABLE => value & 0xffff,
+                spu_voice_reg::FIQ_ENABLE_HI => value & 0xff,
+                spu_voice_reg::FIQ_STATUS | spu_voice_reg::FIQ_STATUS_HI => *register & !value,
+                _ => value,
+            };
+            self.spu_voices.write(offset, value);
+            if matches!(
+                offset,
+                spu_voice_reg::FIQ_ENABLE | spu_voice_reg::FIQ_ENABLE_HI
+            ) && self.voice_fiq_pending()
+            {
+                self.raise_spu_interrupt();
+            }
             self.ack_spu_interrupt();
             return Ok(());
         }
@@ -389,30 +416,45 @@ impl Spg290Devices {
         Ok(())
     }
 
-    /// Clear the latched SPU interrupt unless the FIFO or a voice still
-    /// holds it. Any SPU register write acks the voice-end FIQ.
+    fn voice_fiq_pending(&self) -> bool {
+        use spu_voice_reg::{FIQ_ENABLE, FIQ_ENABLE_HI, FIQ_STATUS, FIQ_STATUS_HI};
+        let reg = |offset| self.spu_registers[(offset / 4) as usize];
+        reg(FIQ_ENABLE) & reg(FIQ_STATUS) != 0 || reg(FIQ_ENABLE_HI) & reg(FIQ_STATUS_HI) != 0
+    }
+
+    /// Clear the latched SPU interrupt when both sources release it.
     fn ack_spu_interrupt(&mut self) {
-        if !self.audio.interrupt_pending() && !self.spu_voices.interrupt_pending() {
+        if !self.audio.interrupt_pending() && !self.voice_fiq_pending() {
             self.pending_interrupts &= !(1_u64 << SPU_INTERRUPT_SOURCE);
         }
     }
 
-    /// Latch the SPU interrupt after a hardware voice ended its sample.
+    /// Latch the SPU interrupt after an enabled voice advances its sample clock.
     pub fn raise_spu_interrupt(&mut self) {
         self.pending_interrupts |= 1_u64 << SPU_INTERRUPT_SOURCE;
     }
 
     /// Mix the hardware voices against the DAC FIFO for `cpu_cycles` of
     /// emulated time. Voice sample data is fetched through `reader`; returns
-    /// whether a voice-end FIQ raised during this pass.
+    /// whether an enabled voice raised a sample-clock FIQ during this pass.
     pub fn render_spu_voices(
         &mut self,
         cpu_cycles: u64,
         reader: &mut dyn FnMut(u32) -> u16,
     ) -> bool {
-        self.audio
+        let sample_clocks = self
+            .audio
             .render_mix(cpu_cycles, &mut self.spu_voices, reader);
-        self.spu_voices.interrupt_pending()
+        if sample_clocks == 0 {
+            return false;
+        }
+        use spu_voice_reg::{FIQ_ENABLE, FIQ_ENABLE_HI, FIQ_STATUS, FIQ_STATUS_HI};
+        let low = sample_clocks & 0xffff;
+        let high = sample_clocks >> 16;
+        self.spu_registers[(FIQ_STATUS / 4) as usize] |= low;
+        self.spu_registers[(FIQ_STATUS_HI / 4) as usize] |= high;
+        low & self.spu_registers[(FIQ_ENABLE / 4) as usize] != 0
+            || high & self.spu_registers[(FIQ_ENABLE_HI / 4) as usize] != 0
     }
 
     /// Re-register every device's next discrete event in the scheduler.
@@ -599,7 +641,7 @@ impl Spg290Devices {
         if self.video.interrupt_pending() || self.gpu_software_interrupt {
             sources |= 1_u64 << PPU_INTERRUPT_SOURCE;
         }
-        if self.audio.interrupt_pending() || self.spu_voices.interrupt_pending() {
+        if self.audio.interrupt_pending() || self.voice_fiq_pending() {
             sources |= 1_u64 << SPU_INTERRUPT_SOURCE;
         }
         sources
@@ -1278,6 +1320,37 @@ mod tests {
 
         assert_eq!(devices.read_u32(SPU_BASE).unwrap(), 0x00ff);
         assert_eq!(devices.read_u32(SPU_BASE + 0xc000).unwrap(), 0x1234_5678);
+    }
+
+    #[test]
+    fn voice_fiq_requires_the_enable_bit_and_clears_on_status_write() {
+        let mut devices = Spg290Devices::new();
+        devices.write_u32(SPU_BASE + 4, 0x4000).unwrap();
+        devices.write_u32(SPU_BASE + 0x800, 0x10000).unwrap();
+        devices.write_u32(SPU_BASE + 0x1000, 1).unwrap();
+
+        let cycles = CPU_CLOCK_HZ / 1000;
+        assert!(!devices.render_spu_voices(cycles, &mut |_| 0xffff));
+        assert_eq!(devices.read_u32(SPU_BASE + 0x102c).unwrap(), 1);
+        assert_eq!(devices.read_u32(SPU_BASE + 0x100c).unwrap(), 1);
+        assert_eq!(
+            devices.active_interrupts() & (1_u64 << SPU_INTERRUPT_SOURCE),
+            0
+        );
+
+        devices.write_u32(SPU_BASE + 0x1008, 1).unwrap();
+        assert_eq!(
+            devices.take_pending_interrupts(),
+            1_u64 << SPU_INTERRUPT_SOURCE
+        );
+        devices.write_u32(SPU_BASE + 0x100c, 0).unwrap();
+        assert_eq!(devices.read_u32(SPU_BASE + 0x100c).unwrap(), 1);
+        devices.write_u32(SPU_BASE + 0x100c, 1).unwrap();
+        assert_eq!(devices.read_u32(SPU_BASE + 0x100c).unwrap(), 0);
+        assert_eq!(
+            devices.active_interrupts() & (1_u64 << SPU_INTERRUPT_SOURCE),
+            0
+        );
     }
 
     #[test]

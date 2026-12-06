@@ -14,6 +14,10 @@ pub(crate) mod spu_voice_reg {
     pub const MAIN_VOL: u32 = 0x1004;
     pub const CH_ENABLE: u32 = 0x1000;
     pub const CH_ENABLE_HI: u32 = 0x1400;
+    pub const FIQ_ENABLE: u32 = 0x1008;
+    pub const FIQ_ENABLE_HI: u32 = 0x1408;
+    pub const FIQ_STATUS: u32 = 0x100c;
+    pub const FIQ_STATUS_HI: u32 = 0x140c;
     pub const CH_STOP: u32 = 0x102c;
     pub const CH_STATUS: u32 = 0x103c;
     pub const CH_STOP_HI: u32 = 0x142c;
@@ -178,7 +182,6 @@ pub(crate) struct SpuVoices {
     ch_stop: u32,
     main_vol: u32,
     main_vol_written: bool,
-    irq_pending: bool,
 }
 
 impl Default for SpuVoices {
@@ -189,7 +192,6 @@ impl Default for SpuVoices {
             ch_stop: 0,
             main_vol: 0,
             main_vol_written: false,
-            irq_pending: false,
         }
     }
 }
@@ -221,8 +223,6 @@ impl SpuVoices {
     pub(crate) fn write(&mut self, offset: u32, value: u32) {
         match offset {
             spu_voice_reg::CH_ENABLE | spu_voice_reg::CH_ENABLE_HI => {
-                // Reconfiguring the voices acks a pending voice-end FIQ.
-                self.irq_pending = false;
                 let base = if offset == spu_voice_reg::CH_ENABLE_HI {
                     16
                 } else {
@@ -254,7 +254,6 @@ impl SpuVoices {
                 self.ch_enable = next;
             }
             spu_voice_reg::CH_STOP | spu_voice_reg::CH_STOP_HI => {
-                self.irq_pending = false;
                 let shift = if offset == spu_voice_reg::CH_STOP_HI {
                     16
                 } else {
@@ -319,17 +318,12 @@ impl SpuVoices {
     }
 
     /// Natural end of the sample stream: the voice stops, its enable bit
-    /// clears, the stop flag latches and the voice FIQ raises.
+    /// clears and the stop flag latches.
     fn end_voice(&mut self, index: usize) {
         self.voices[index].active = false;
         self.voices[index].started_waddr = 0xffff_ffff;
         self.ch_enable &= !(1 << index);
         self.ch_stop |= 1 << index;
-        self.irq_pending = true;
-    }
-
-    pub(crate) fn interrupt_pending(&self) -> bool {
-        self.irq_pending
     }
 
     pub(crate) fn main_volume(&self) -> Option<f32> {
@@ -337,10 +331,14 @@ impl SpuVoices {
             .then(|| f32::from((self.main_vol & 0x7f) as u8) / 127.0)
     }
 
-    /// Advance every active voice by the output samples that elapsed and
-    /// return the summed stereo voice mix for those samples, one frame per
-    /// call, through `samples`.
-    fn render(&mut self, due: u32, reader: &mut dyn FnMut(u32) -> u16, samples: &mut Vec<i16>) {
+    /// Append the stereo mix and report which voices advanced their source sample clock.
+    fn render(
+        &mut self,
+        due: u32,
+        reader: &mut dyn FnMut(u32) -> u16,
+        samples: &mut Vec<i16>,
+    ) -> u32 {
+        let mut sample_clocks = 0;
         for _ in 0..due {
             let mut mix_l = 0_i32;
             let mut mix_r = 0_i32;
@@ -357,6 +355,7 @@ impl SpuVoices {
                     self.voices[index].phase_acc.wrapping_add(step_q16 as u32);
                 while self.voices[index].phase_acc >= 0x1_0000 && self.voices[index].active {
                     self.voices[index].phase_acc -= 0x1_0000;
+                    sample_clocks |= 1 << index;
                     if !self.fetch_next_sample(index, reader) {
                         self.end_voice(index);
                         break;
@@ -381,6 +380,7 @@ impl SpuVoices {
             samples.push(mix_l as i16);
             samples.push(mix_r as i16);
         }
+        sample_clocks
     }
 
     /// Decode one source sample for a voice. Returns `false` at the stream's
@@ -610,20 +610,20 @@ impl DacFifo {
     /// Advance the output mixer by `cpu_cycles` of emulated time: due
     /// 44100 Hz frames mix the hardware voices with the DAC FIFO stream,
     /// scaled by the VolSel control and the master volume, and append to
-    /// the output queue.
+    /// the output queue. Returns the voice sample clocks that advanced.
     pub(crate) fn render_mix(
         &mut self,
         cpu_cycles: u64,
         voices: &mut SpuVoices,
         reader: &mut dyn FnMut(u32) -> u16,
-    ) {
+    ) -> u32 {
         self.output_frac = self
             .output_frac
             .saturating_add(cpu_cycles * SPU_OUTPUT_RATE_HZ);
         let due = (self.output_frac / CPU_CLOCK_HZ) as u32;
         self.output_frac %= CPU_CLOCK_HZ;
         if due == 0 {
-            return;
+            return 0;
         }
 
         // VolSel scales the whole mix (1/16, 1/4, 1, 2 on hardware; halved
@@ -632,7 +632,7 @@ impl DacFifo {
         let master = voices.main_volume().unwrap_or(1.0);
 
         let mut mixed: Vec<i16> = Vec::with_capacity(due as usize * 2);
-        voices.render(due, reader, &mut mixed);
+        let sample_clocks = voices.render(due, reader, &mut mixed);
         for pair in mixed.as_chunks::<2>().0 {
             let (fifo_l, fifo_r) = self.next_fifo_frame();
             let out_l = clip16((((pair[0] as f32) * master + fifo_l as f32) * volsel) as i32);
@@ -640,6 +640,7 @@ impl DacFifo {
             self.output_samples.push(out_l);
             self.output_samples.push(out_r);
         }
+        sample_clocks
     }
 
     pub(crate) fn drain_samples(&mut self, destination: &mut Vec<i16>) {
@@ -839,7 +840,8 @@ impl SpuVoices {
         writer.u32(self.ch_stop);
         writer.u32(self.main_vol);
         writer.bool(self.main_vol_written);
-        writer.bool(self.irq_pending);
+        // Preserve the former voice-end IRQ byte in the save state layout.
+        writer.bool(false);
     }
 
     pub(crate) fn load_state(
@@ -876,7 +878,7 @@ impl SpuVoices {
         self.ch_stop = reader.u32()?;
         self.main_vol = reader.u32()?;
         self.main_vol_written = reader.bool()?;
-        self.irq_pending = reader.bool()?;
+        reader.bool()?;
         Ok(())
     }
 }
@@ -1002,7 +1004,6 @@ mod tests {
         assert!(ended, "the voice must stop at the 0xffff end code");
         assert_eq!(voices.read(spu_voice_reg::CH_STATUS).unwrap() & 1, 0);
         assert_eq!(voices.read(spu_voice_reg::CH_STOP).unwrap() & 1, 1);
-        assert!(voices.interrupt_pending(), "voice end raises the FIQ");
     }
 
     #[test]
@@ -1057,7 +1058,7 @@ mod tests {
     fn stop_flag_gates_restarting_until_cleared() {
         let mut voices = SpuVoices::default();
         decode_with(&mut voices, &[0xffff], 1 << 14, 0x10000, 2);
-        assert!(voices.interrupt_pending());
+        assert_eq!(voices.read(spu_voice_reg::CH_STOP), Some(1));
 
         // The end flag latched, so re-enabling the voice must not start it.
         voices.write(spu_voice_reg::CH_ENABLE, 1);
@@ -1067,7 +1068,7 @@ mod tests {
         // suppressed start left the register bit set, so a plain re-write
         // would not produce a rising edge.
         voices.write(spu_voice_reg::CH_STOP, 1);
-        assert!(!voices.interrupt_pending(), "stop-flag write acks the FIQ");
+        assert_eq!(voices.read(spu_voice_reg::CH_STOP), Some(0));
         voices.write(spu_voice_reg::CH_ENABLE, 0);
         voices.write(spu_voice_reg::CH_ENABLE, 1);
         assert_eq!(voices.read(spu_voice_reg::CH_STATUS).unwrap() & 1, 1);

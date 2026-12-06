@@ -176,8 +176,10 @@ impl Bus {
             let aligned = address & !3;
             let shift = (address & 3) * 8;
             let mask = 0xff_u32 << shift;
-            let current = self.devices.read_u32(aligned)?;
-            return self.write_mmio_u32(aligned, (current & !mask) | (u32::from(value) << shift));
+            let value =
+                self.devices
+                    .subword_write_value(aligned, mask, u32::from(value) << shift)?;
+            return self.write_mmio_u32(aligned, value);
         }
         match address {
             0..=DRAM_END => {
@@ -256,8 +258,10 @@ impl Bus {
             let aligned = masked & !3;
             let shift = (masked & 2) * 8;
             let mask = 0xffff_u32 << shift;
-            let current = self.devices.read_u32(aligned)?;
-            return self.write_mmio_u32(aligned, (current & !mask) | (u32::from(value) << shift));
+            let value =
+                self.devices
+                    .subword_write_value(aligned, mask, u32::from(value) << shift)?;
+            return self.write_mmio_u32(aligned, value);
         }
         let bytes = value.to_le_bytes();
         self.write_u8(address, bytes[0])?;
@@ -1185,6 +1189,22 @@ mod tests {
         assert_eq!(bus.read_u32(0x0807_0060).unwrap(), 0xbbcc_aa44);
         assert_eq!(bus.read_u8(0x0807_0061).unwrap(), 0xaa);
         assert_eq!(bus.read_u16(0x0807_0062).unwrap(), 0xbbcc);
+    }
+
+    #[test]
+    fn spu_fiq_status_subword_acknowledges_only_selected_bits() {
+        let mut bus = test_bus();
+        bus.write_u16(0, 0xffff).unwrap();
+        bus.write_u32(0x0805_0004, 0x4000).unwrap();
+        bus.write_u32(0x0805_0800, 0x10000).unwrap();
+        bus.write_u32(0x0805_1000, 1).unwrap();
+        bus.tick(crate::CPU_CLOCK_HZ / 1000).unwrap();
+
+        bus.write_u16(0x0805_100e, 0xffff).unwrap();
+        bus.write_u8(0x0805_100d, 0xff).unwrap();
+        assert_eq!(bus.read_u32(0x0805_100c).unwrap(), 1);
+        bus.write_u8(0x0805_100c, 1).unwrap();
+        assert_eq!(bus.read_u32(0x0805_100c).unwrap(), 0);
     }
 
     #[test]
