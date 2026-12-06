@@ -57,8 +57,9 @@ fn controller_from_keys(
     for &(button, key) in buttons {
         controller.set_button(button, is_down(key));
     }
-    controller.analog_x = axis_value(is_down(axes[0]), is_down(axes[1]));
-    controller.analog_y = axis_value(is_down(axes[2]), is_down(axes[3]));
+    // The HyperScan sends larger values for left and up.
+    controller.analog_x = axis_value(is_down(axes[1]), is_down(axes[0]));
+    controller.analog_y = axis_value(is_down(axes[3]), is_down(axes[2]));
     controller
 }
 
@@ -78,11 +79,27 @@ mod tests {
     fn maps_both_players_and_centers_unpressed_axes() {
         let state = state_from_keys(|key| matches!(key, Key::Left | Key::Z | Key::I | Key::F));
 
-        assert_eq!(state.controllers[0].analog_x, 0);
+        assert_eq!(state.controllers[0].analog_x, u8::MAX);
         assert_eq!(state.controllers[0].analog_y, 0x7f);
         assert!(state.controllers[0].button_pressed(ControllerButton::Green));
-        assert_eq!(state.controllers[1].analog_y, 0);
+        assert_eq!(state.controllers[1].analog_y, u8::MAX);
         assert!(state.controllers[1].button_pressed(ControllerButton::Green));
+    }
+
+    #[test]
+    fn direction_keys_follow_the_hyperscan_axes_on_both_ports() {
+        for (left, right, up, down, port) in [
+            (Key::Left, Key::Right, Key::Up, Key::Down, 0),
+            (Key::J, Key::L, Key::I, Key::K, 1),
+        ] {
+            let upper_left = state_from_keys(|key| key == up || key == left).controllers[port];
+            let lower_right = state_from_keys(|key| key == down || key == right).controllers[port];
+            let opposing = state_from_keys(|key| [left, right, up, down].contains(&key));
+            assert_eq!((upper_left.analog_x, upper_left.analog_y), (255, 255));
+            assert_eq!((lower_right.analog_x, lower_right.analog_y), (0, 0));
+            let centered = opposing.controllers[port];
+            assert_eq!((centered.analog_x, centered.analog_y), (0x7f, 0x7f));
+        }
     }
 
     #[test]

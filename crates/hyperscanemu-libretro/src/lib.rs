@@ -760,12 +760,12 @@ unsafe fn poll_input(callback: InputStateCallback) -> InputState {
         let up = callback(port, RETRO_DEVICE_JOYPAD, 0, JOYPAD_UP) != 0;
         let down = callback(port, RETRO_DEVICE_JOYPAD, 0, JOYPAD_DOWN) != 0;
         controller.analog_x = if analog_x == 0 {
-            dpad_axis(left, right)
+            dpad_axis(right, left)
         } else {
             analog_to_u8(analog_x)
         };
         controller.analog_y = if analog_y == 0 {
-            dpad_axis(up, down)
+            dpad_axis(down, up)
         } else {
             analog_to_u8(analog_y)
         };
@@ -786,7 +786,8 @@ fn dpad_axis(negative: bool, positive: bool) -> u8 {
 }
 
 fn analog_to_u8(value: i16) -> u8 {
-    ((i32::from(value) + 32_768) * 255 / 65_535) as u8
+    // RetroPad axes increase to the right and down; HyperScan axes increase left and up.
+    ((32_767 - i32::from(value)) * 255 / 65_535) as u8
 }
 
 #[cfg(test)]
@@ -911,9 +912,44 @@ mod tests {
 
     #[test]
     fn analog_range_maps_to_controller_bytes() {
-        assert_eq!(analog_to_u8(i16::MIN), 0);
+        assert_eq!(analog_to_u8(i16::MIN), 255);
         assert_eq!(analog_to_u8(0), 127);
-        assert_eq!(analog_to_u8(i16::MAX), 255);
+        assert_eq!(analog_to_u8(i16::MAX), 0);
+    }
+
+    #[test]
+    fn dpad_and_stick_follow_the_hyperscan_axes() {
+        unsafe extern "C" fn dpad(port: u32, device: u32, _: u32, id: u32) -> i16 {
+            i16::from(
+                device == RETRO_DEVICE_JOYPAD
+                    && matches!(
+                        (port, id),
+                        (0, JOYPAD_UP | JOYPAD_LEFT) | (1, JOYPAD_DOWN | JOYPAD_RIGHT)
+                    ),
+            )
+        }
+
+        unsafe extern "C" fn stick(port: u32, device: u32, _: u32, id: u32) -> i16 {
+            match (port, device, id) {
+                (0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_ID_ANALOG_X | RETRO_DEVICE_ID_ANALOG_Y) => {
+                    i16::MIN
+                }
+                (1, RETRO_DEVICE_ANALOG, RETRO_DEVICE_ID_ANALOG_X | RETRO_DEVICE_ID_ANALOG_Y) => {
+                    i16::MAX
+                }
+                (0, RETRO_DEVICE_JOYPAD, JOYPAD_DOWN) => 1,
+                (1, RETRO_DEVICE_JOYPAD, JOYPAD_UP) => 1,
+                _ => 0,
+            }
+        }
+
+        for source in [dpad as InputStateCallback, stick] {
+            let input = unsafe { poll_input(source) };
+            assert_eq!(input.controllers[0].analog_y, u8::MAX);
+            assert_eq!(input.controllers[1].analog_y, 0);
+            assert_eq!(input.controllers[0].analog_x, u8::MAX);
+            assert_eq!(input.controllers[1].analog_x, 0);
+        }
     }
 
     #[test]
