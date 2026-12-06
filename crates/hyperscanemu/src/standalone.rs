@@ -121,6 +121,7 @@ fn run_window(mut emulator: Emulator, options: &PlayOptions) -> Result<()> {
         }
     };
     let mut paused = false;
+    let mut ejected_card = None;
     let mut title_timer = Instant::now();
     let mut title_frames = 0_u64;
 
@@ -141,6 +142,15 @@ fn run_window(mut emulator: Emulator, options: &PlayOptions) -> Result<()> {
             }
             if let Some(audio) = &audio {
                 audio.clear();
+            }
+        }
+        if window.is_key_pressed(Key::F8, KeyRepeat::No) {
+            if let Some(card) = ejected_card.take() {
+                emulator.insert_card(card);
+                eprintln!("inserted RFID card");
+            } else if let Some(card) = emulator.eject_card() {
+                ejected_card = Some(card);
+                eprintln!("ejected RFID card");
             }
         }
         if !paused {
@@ -175,7 +185,7 @@ fn run_window(mut emulator: Emulator, options: &PlayOptions) -> Result<()> {
     }
     // RFID saves: write the card image back when the guest changed it.
     if let Some(path) = options.card.as_deref() {
-        if let Some(card) = emulator.eject_card() {
+        if let Some(card) = emulator.card().or(ejected_card.as_ref()) {
             if card.is_dirty() {
                 std::fs::write(path, card.bytes())
                     .with_context(|| format!("failed to write {}", path.display()))?;

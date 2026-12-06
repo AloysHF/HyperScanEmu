@@ -46,6 +46,7 @@ const JOYPAD_L: u32 = 10;
 const JOYPAD_R: u32 = 11;
 const JOYPAD_L2: u32 = 12;
 const JOYPAD_R2: u32 = 13;
+const JOYPAD_L3: u32 = 14;
 
 type EnvironmentCallback = unsafe extern "C" fn(command: u32, data: *mut c_void) -> bool;
 type VideoCallback =
@@ -125,6 +126,7 @@ struct RetroState {
     input_state: Option<InputStateCallback>,
     emulator: Option<Emulator>,
     published_card: [u8; CARD_SIZE],
+    card_button_down: bool,
     stopped: bool,
 }
 
@@ -139,6 +141,7 @@ impl RetroState {
             input_state: None,
             emulator: None,
             published_card: EMPTY_CARD,
+            card_button_down: false,
             stopped: false,
         }
     }
@@ -155,11 +158,16 @@ struct CardSave(UnsafeCell<[u8; CARD_SIZE]>);
 unsafe impl Sync for CardSave {}
 
 impl CardSave {
-    fn apply_frontend_save(&self, previous: &[u8; CARD_SIZE], emulator: &mut Emulator) {
+    fn apply_frontend_save(&self, published: &mut [u8; CARD_SIZE], emulator: &mut Emulator) {
         let bytes = unsafe { self.0.get().read() };
-        if bytes == *previous {
+        if bytes == *published {
             return;
         }
+        *published = bytes;
+        Self::insert(emulator, bytes);
+    }
+
+    fn insert(emulator: &mut Emulator, bytes: [u8; CARD_SIZE]) {
         if bytes == EMPTY_CARD {
             emulator.eject_card();
         } else {
@@ -167,13 +175,22 @@ impl CardSave {
         }
     }
 
-    fn publish(&self, emulator: &Emulator) -> [u8; CARD_SIZE] {
-        let bytes = emulator.card().map_or(EMPTY_CARD, |card| *card.bytes());
+    fn publish(&self, bytes: [u8; CARD_SIZE]) {
         // Avoid rewriting save RAM during frames that leave the card unchanged.
         if unsafe { self.0.get().read() } != bytes {
             unsafe { self.0.get().write(bytes) };
         }
-        bytes
+    }
+
+    fn capture(&self, published: &mut [u8; CARD_SIZE], emulator: &Emulator) {
+        // Save RAM keeps the selected card while the virtual reader is empty.
+        if let Some(card) = emulator.card() {
+            *published = *card.bytes();
+            self.publish(*published);
+        } else {
+            // A frontend can load save RAM just before restoring an empty reader.
+            *published = unsafe { self.0.get().read() };
+        }
     }
 }
 
@@ -437,6 +454,11 @@ pub extern "C" fn retro_run() {
             .input_state
             .map(|callback| unsafe { poll_input(callback) })
             .unwrap_or_default();
+        let card_pressed = state
+            .input_state
+            .is_some_and(|callback| unsafe { callback(0, RETRO_DEVICE_JOYPAD, 0, JOYPAD_L3) != 0 });
+        let toggle_card = card_pressed && !state.card_button_down;
+        state.card_button_down = card_pressed;
         let video = state.video;
         let audio = state.audio;
         let audio_batch = state.audio_batch;
@@ -450,9 +472,12 @@ pub extern "C" fn retro_run() {
             return;
         };
         CARD_SAVE.apply_frontend_save(published_card, emulator);
+        if toggle_card && emulator.eject_card().is_none() {
+            CardSave::insert(emulator, *published_card);
+        }
         emulator.set_input(input);
         let outcome = emulator.run_frontend_frame();
-        *published_card = CARD_SAVE.publish(emulator);
+        CARD_SAVE.capture(published_card, emulator);
         if let Err(error) = outcome {
             *stopped = true;
             drop(state);
@@ -586,7 +611,7 @@ pub extern "C" fn retro_unserialize(data: *const c_void, size: usize) -> bool {
         };
         match emulator.deserialize(payload) {
             Ok(()) => {
-                *published_card = CARD_SAVE.publish(emulator);
+                CARD_SAVE.capture(published_card, emulator);
                 *stopped = false;
                 log_info("HyperScanEmu: save state restored");
                 true
@@ -647,9 +672,11 @@ pub unsafe extern "C" fn retro_load_game(game: *const RetroGameInfo) -> bool {
         }
         {
             let mut state = lock_state();
-            state.published_card = CARD_SAVE.publish(&emulator);
+            state.published_card = EMPTY_CARD;
+            CARD_SAVE.publish(EMPTY_CARD);
             state.emulator = Some(emulator);
             state.stopped = false;
+            state.card_button_down = false;
         }
         log_info(&format!("HyperScanEmu: loaded {}", path.display()));
         true
@@ -808,7 +835,7 @@ mod tests {
         emulator.insert_card(CardImage::from_bytes(&card).unwrap());
         {
             let mut state = lock_state();
-            state.published_card = CARD_SAVE.publish(&emulator);
+            CARD_SAVE.capture(&mut state.published_card, &emulator);
             state.emulator = Some(emulator);
         }
 
@@ -834,10 +861,10 @@ mod tests {
 
         let save_ram = retro_get_memory_data(RETRO_MEMORY_SAVE_RAM).cast::<[u8; CARD_SIZE]>();
         assert_eq!(retro_get_memory_size(RETRO_MEMORY_SAVE_RAM), CARD_SIZE);
-        assert!(!save_ram.is_null());
-        assert_eq!(unsafe { save_ram.read() }, card);
+        assert_eq!(save_ram, CARD_SAVE.0.get());
+        assert_eq!(unsafe { CARD_SAVE.0.get().read() }, card);
         let replacement = [0x31; CARD_SIZE];
-        unsafe { save_ram.write(replacement) };
+        unsafe { CARD_SAVE.0.get().write(replacement) };
         {
             let mut state = lock_state();
             let RetroState {
@@ -848,13 +875,20 @@ mod tests {
             let emulator = emulator.as_mut().unwrap();
             CARD_SAVE.apply_frontend_save(published_card, emulator);
             assert_eq!(emulator.card().unwrap().bytes(), &replacement);
+            emulator.eject_card();
+            *published_card = EMPTY_CARD;
+            CARD_SAVE.capture(published_card, emulator);
+            assert_eq!(*published_card, replacement);
+            assert_eq!(unsafe { CARD_SAVE.0.get().read() }, replacement);
+            CardSave::insert(emulator, *published_card);
+            assert_eq!(emulator.card().unwrap().bytes(), &replacement);
         }
         assert!(retro_unserialize(buffer.as_ptr().cast(), buffer.len()));
         assert_eq!(
             retro_get_memory_data(RETRO_MEMORY_SAVE_RAM),
             save_ram.cast()
         );
-        assert_eq!(unsafe { save_ram.read() }, card);
+        assert_eq!(unsafe { CARD_SAVE.0.get().read() }, card);
 
         let mut padded = vec![0xff; size + 64];
         assert!(retro_serialize(padded.as_mut_ptr().cast(), padded.len()));

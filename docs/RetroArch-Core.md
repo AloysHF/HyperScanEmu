@@ -83,6 +83,8 @@ using the content's base name and the `.srm` extension. For example, use
 `Game.srm` for `Game.cue` and load the game. An empty save (120 zero
 bytes) represents an empty reader. The core reports card writes through
 save RAM so RetroArch can persist them using its normal save settings.
+Press player one's **L3** (left-stick click) to eject or reinsert the card.
+The selected image remains in save RAM while the reader is empty.
 
 Create new save states after switching from a version that ran the
 original firmware. Existing HLE states use the same versioned envelope.

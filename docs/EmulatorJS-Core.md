@@ -142,6 +142,7 @@ by EmulatorJS.
 Save states use the same versioned `HSEM` envelope as the native builds, so
 EmulatorJS's save buttons are enabled by `"save": true` in `core.json`. For
 RFID, import or export a 120-byte `.srm` image through the save-file controls.
+Player one's RetroPad L3 button ejects or reinserts the selected card.
 
 ## Building the bundle
 

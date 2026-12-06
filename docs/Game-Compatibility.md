@@ -37,7 +37,7 @@ The RFID tests used synthetic character card images.
 | Title | Revision | Verified gameplay milestone |
 |---|---|---|
 | Ben 10 | USE2 | Episode Mode, first mission Robot Attack, movement and attacks after loading |
-| Interstellar Wrestling League | USE2 | Single Game card scan and arena selection, active bout with changing score and timer |
+| Interstellar Wrestling League | USE2 | Single Game card scan and arena selection, active bout, ejecting the character card, and resuming after the battle-mod scan |
 | Marvel Heroes | USE2 | Single-player card scan, first stage and combat; card data written and read on reinsertion |
 | Spider-Man | USA | New game, movement and web swinging to the Pizza Delivery prompt |
 | X-Men | USE2 | Quickfight card scan and active combat at 640×480 |

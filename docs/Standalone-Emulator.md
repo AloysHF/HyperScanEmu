@@ -66,7 +66,7 @@ hyperscan-emu game.zip --lle-boot --system-dir system --headless --frames 300
 | `<MEDIA>` | — | Path to BIN, CUE, or ZIP game media. |
 | `--system-dir <DIR>` | `system` | Directory containing firmware for `--trace` and `--lle-boot`. |
 | `--lle-boot` | off | Run the original firmware for diagnostic comparison. |
-| `--card <PATH>` | none | Insert a 120-byte RFID card image at boot (card saves and character scans). |
+| `--card <PATH>` | none | Insert a 120-byte RFID card image at boot. Press F8 to eject or reinsert it. |
 | `-s, --scale <1-8>` | `1` | Initial integer window scale. |
 | `-f, --fullscreen` | off | Open a borderless desktop-sized window. |
 | `-v, --volume <0-100>` | `100` | Host audio volume; zero disables audio. |
