@@ -31,6 +31,11 @@ changed the selected menu option in Ben 10 and IWL after restoring
 the same save state used for the no-input run. Confirm opened the
 controls page in IWL.
 
+In later tests with synthetic RFID character cards, IWL USE2 loaded a
+Single Game bout with both wrestlers visible and the match timer and score
+changing. X-Men USE2 accepted its character card and started a Quickfight
+bout with both fighters visible at 640×480.
+
 Complete gameplay, audio accuracy, and RFID save/load flows still need
 qualification before HLE can replace firmware boot.
 

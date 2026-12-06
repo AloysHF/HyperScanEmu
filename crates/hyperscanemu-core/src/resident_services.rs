@@ -85,7 +85,10 @@ const TIMER1_CONTROL: u32 = 0x0816_1000;
 const TIMER2_CONTROL: u32 = 0x0816_2000;
 const TIMER2_GATE: u32 = 0x0821_0074;
 const TIMER_OVERFLOW: u32 = 1 << 26;
+const TIMER_IRQ_ENABLE: u32 = 1 << 27;
 const TIMER_ACK: u32 = 0x8c00_0000;
+const PPU_IRQ_ENABLE: u32 = 0x0801_0080;
+const CARD_TIMER_SNAPSHOT: u32 = 0xa004_13c8;
 const DAC_ACK: u32 = 0xc007;
 const PAD_REPORT_COUNT: u32 = 0xa004_129c;
 const PAD_PORT_MASK: u32 = 0xa004_12a0;
@@ -131,6 +134,8 @@ pub mod entry {
     pub const CARD_GET_UID: u32 = 0x083c;
     pub const CARD_READ: u32 = 0x0848;
     pub const CARD_WRITE: u32 = 0x0854;
+    pub const CARD_PAUSE_INTERRUPTS: u32 = 0x0860;
+    pub const CARD_RESUME_INTERRUPTS: u32 = 0x086c;
 }
 
 /// Why a resident-service dispatch could not be completed.
@@ -393,6 +398,8 @@ impl ResidentServices {
                 | entry::CARD_GET_UID
                 | entry::CARD_READ
                 | entry::CARD_WRITE
+                | entry::CARD_PAUSE_INTERRUPTS
+                | entry::CARD_RESUME_INTERRUPTS
         )
     }
 
@@ -640,6 +647,13 @@ impl ResidentServices {
                 cpu.set_register(4, u32::from(complete))?;
                 self.return_register(cpu, entry)
             }
+            entry::CARD_PAUSE_INTERRUPTS | entry::CARD_RESUME_INTERRUPTS => {
+                let pause = entry == entry::CARD_PAUSE_INTERRUPTS;
+                Self::set_card_interrupt_pause(bus, pause)?;
+                cpu.set_register(4, if pause { 0x8816_5000 } else { 0x8801_0080 })?;
+                cpu.set_register(5, u32::from(!pause))?;
+                self.return_register(cpu, entry)
+            }
             entry::FRAME_TICK => {
                 let ticks = bus.read_u32(bios_field::FRAME_TICKS)?;
                 bus.write_u32(bios_field::FRAME_TICKS, ticks.wrapping_add(1))?;
@@ -650,6 +664,20 @@ impl ResidentServices {
                 ResidentError::UnhandledResidentEntry { pc: other },
             )),
         }
+    }
+
+    fn set_card_interrupt_pause(bus: &mut Bus, pause: bool) -> Result<(), EmulatorError> {
+        for index in 0..6 {
+            let control = TIMER0_CONTROL + index * 0x1000;
+            let snapshot = CARD_TIMER_SNAPSHOT + index * 4;
+            if pause {
+                bus.write_u32(snapshot, bus.read_u32(control)?)?;
+                bus.write_u32(control, 0)?;
+            } else if bus.read_u32(snapshot)? & TIMER_IRQ_ENABLE != 0 {
+                bus.write_u32(control, TIMER_ACK)?;
+            }
+        }
+        bus.write_u32(PPU_IRQ_ENABLE, u32::from(!pause))
     }
 
     pub(crate) fn reset_pad_configuration(bus: &mut Bus) -> Result<(), EmulatorError> {

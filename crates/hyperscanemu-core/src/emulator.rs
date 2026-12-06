@@ -918,6 +918,42 @@ mod tests {
         let buffer = call_service(&mut emulator, 0x0848, [10, 2, 0]);
         assert_eq!(emulator.bus.read_u8(buffer).unwrap(), 0xa5);
         assert_eq!(emulator.bus.read_u8(buffer + 1).unwrap(), 0x5a);
+
+        let ejected = emulator.eject_card().unwrap();
+        assert!(ejected.is_dirty());
+        let mut reloaded = test_hle();
+        reloaded.insert_card(CardImage::from_bytes(ejected.bytes()).unwrap());
+        let buffer = call_service(&mut reloaded, 0x0848, [10, 2, 0]);
+        assert_eq!(reloaded.bus.read_u16(buffer).unwrap(), 0x5aa5);
+        assert!(!reloaded.eject_card().unwrap().is_dirty());
+    }
+
+    #[test]
+    fn hle_card_interrupt_pause_preserves_timer_selection_across_save_state() {
+        let mut emulator = test_hle();
+        emulator.bus.write_u32(0x0816_0000, 0x8800_0000).unwrap();
+        emulator.bus.write_u32(0x0816_1000, 0x8000_0000).unwrap();
+        emulator.bus.write_u32(0x0816_5000, 0x8800_0000).unwrap();
+        emulator.bus.write_u32(0x0801_0080, 1).unwrap();
+        call_service(&mut emulator, 0x0860, [0; 3]);
+
+        for index in 0..6 {
+            assert_eq!(
+                emulator.bus.read_u32(0x0816_0000 + index * 0x1000).unwrap() >> 27,
+                0
+            );
+        }
+        assert_eq!(emulator.bus.read_u32(0x0801_0080).unwrap(), 0);
+
+        let state = emulator.serialize();
+        let mut restored = test_hle();
+        restored.deserialize(&state).unwrap();
+        call_service(&mut restored, 0x086c, [0; 3]);
+        let timer_control = |address| restored.bus.read_u32(address).unwrap() & 0x8800_0000;
+        assert_eq!(timer_control(0x0816_0000), 0x8800_0000);
+        assert_eq!(timer_control(0x0816_1000), 0);
+        assert_eq!(timer_control(0x0816_5000), 0x8800_0000);
+        assert_eq!(restored.bus.read_u32(0x0801_0080).unwrap(), 1);
     }
 
     #[test]

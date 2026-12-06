@@ -70,9 +70,10 @@ resident services natively (`resident_services.rs`):
 - input: the controller services (`0x8f0` through `0x914`) configure the
   requested ports and publish current button and axis reports in guest
   DRAM. HLE completes these reads synchronously;
-- card reader: the RFID reader cluster (`0x80c` through `0x854`) models the
+- card reader: the RFID reader cluster (`0x80c` through `0x86c`) models the
   initialization delay, power calls, presence, UID and block read/write.
-  Data accesses use the inserted card image;
+  Card transactions can pause timers and VBlank, then restore the timers
+  whose interrupts were enabled. Data accesses use the inserted card image;
 - helper services: DMA setup, memory-control unlock, critical sections and
   the OS version query;
 - boot state: the measured handoff MMIO register file, including the
