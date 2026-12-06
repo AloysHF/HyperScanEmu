@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="在浏览器中加载 Mattel HyperScan 光盘镜像即可直接运行，无需安装。由 EmulatorJS 与 HyperScanEmu WebAssembly 核心驱动。">
+  <meta name="description" content="在浏览器中直接运行 Mattel HyperScan 光盘镜像，无需 BIOS 文件。由 EmulatorJS 与 HyperScanEmu WebAssembly 核心驱动。">
   <meta name="theme-color" content="#0A0E14">
   <title>在线试玩 HyperScan — HyperScanEmu</title>
   <link rel="stylesheet" href="css/style.css">
@@ -192,7 +192,7 @@
 
   <main class="play-main">
     <h1 class="play-title" data-i18n="title">在线试玩 <span>HyperScan</span></h1>
-    <p class="play-subtitle" data-i18n="subtitle">选择本机上的光盘镜像（<code>.bin</code> 或包含 CUE/BIN 的 <code>.zip</code>），由 <strong>EmulatorJS</strong> 与 HyperScanEmu WebAssembly 核心在浏览器中直接运行，无需安装。</p>
+    <p class="play-subtitle" data-i18n="subtitle">只需选择本机上的游戏光盘镜像。HyperScanEmu 在浏览器中通过 HLE 启动游戏，无需 BIOS 文件。</p>
 
     <div class="play-stage">
       <div id="game"></div>
@@ -204,7 +204,7 @@
 
       <div id="play-picker" class="play-overlay">
         <h2 data-i18n="picker-title">选择游戏镜像</h2>
-        <p data-i18n="picker-desc">支持单轨 <code>.bin</code> 光盘，CUE + BIN 请先打包成 ZIP。</p>
+        <p data-i18n="picker-desc">选择单轨 <code>.bin</code> 镜像，或包含 CUE 和 BIN 的 <code>.zip</code> 文件。</p>
         <div class="play-picker-files">
           <div class="play-file">
             <label class="btn btn-primary">
@@ -244,14 +244,14 @@
       var translations = {
         zh: {
           'meta-title': '在线试玩 HyperScan — HyperScanEmu',
-          'meta-desc': '在浏览器中加载 Mattel HyperScan 光盘镜像即可直接运行，无需安装。由 EmulatorJS 与 HyperScanEmu WebAssembly 核心驱动。',
+          'meta-desc': '在浏览器中直接运行 Mattel HyperScan 光盘镜像，无需 BIOS 文件。由 EmulatorJS 与 HyperScanEmu WebAssembly 核心驱动。',
           'nav-back': '返回首页',
           'title': '在线试玩 <span>HyperScan</span>',
-          'subtitle': '选择本机上的光盘镜像（<code>.bin</code> 或包含 CUE/BIN 的 <code>.zip</code>），由 <strong>EmulatorJS</strong> 与 HyperScanEmu WebAssembly 核心在浏览器中直接运行，无需安装。',
+          'subtitle': '只需选择本机上的游戏光盘镜像。HyperScanEmu 在浏览器中通过 HLE 启动游戏，无需 BIOS 文件。',
           'status-title': '正在加载核心…',
           'status-desc': '首次启动需要下载 WebAssembly 核心，请稍候。',
           'picker-title': '选择游戏镜像',
-          'picker-desc': '支持单轨 <code>.bin</code> 光盘，CUE + BIN 请先打包成 ZIP。',
+          'picker-desc': '选择单轨 <code>.bin</code> 镜像，或包含 CUE 和 BIN 的 <code>.zip</code> 文件。',
           'pick-game': '选择游戏镜像',
           'picker-hint': '也可以把文件拖进窗口。文件只在浏览器本地处理，不会被上传。可玩的游戏见 <a href="https://github.com/AloysHF/HyperScanEmu/blob/master/docs/Game-Compatibility.md" target="_blank" rel="noopener">兼容进度</a>。',
           'error-title': '无法启动在线模拟器',
@@ -267,14 +267,14 @@
         },
         en: {
           'meta-title': 'Play HyperScan Online — HyperScanEmu',
-          'meta-desc': 'Load a Mattel HyperScan disc image in your browser, no install required. Powered by EmulatorJS and the HyperScanEmu WebAssembly core.',
+          'meta-desc': 'Run a Mattel HyperScan disc image in your browser without BIOS files. Powered by EmulatorJS and the HyperScanEmu WebAssembly core.',
           'nav-back': 'Back to Home',
           'title': 'Play <span>HyperScan</span> Online',
-          'subtitle': 'Pick a disc image (<code>.bin</code>, or a <code>.zip</code> containing CUE/BIN) — <strong>EmulatorJS</strong> and the HyperScanEmu WebAssembly core run it right in the browser.',
+          'subtitle': 'Choose a local game disc image. HyperScanEmu boots it in your browser through HLE without BIOS files.',
           'status-title': 'Loading core…',
           'status-desc': 'The first launch downloads the WebAssembly core.',
           'picker-title': 'Choose a disc image',
-          'picker-desc': 'Choose a single-track <code>.bin</code> disc image or a ZIP containing the CUE and BIN.',
+          'picker-desc': 'Choose a single-track <code>.bin</code> disc image or a <code>.zip</code> with the CUE and BIN.',
           'pick-game': 'Choose Disc Image',
           'picker-hint': 'You can also drop files onto the window. Files are processed locally in your browser and never uploaded. See the <a href="https://github.com/AloysHF/HyperScanEmu/blob/master/docs/Game-Compatibility.md" target="_blank" rel="noopener">compatibility list</a> for playable titles.',
           'error-title': 'Unable to start the online emulator',
