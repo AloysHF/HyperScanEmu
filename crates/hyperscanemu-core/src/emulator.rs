@@ -929,6 +929,31 @@ mod tests {
     }
 
     #[test]
+    fn hle_file_seek_updates_offset_and_preserves_it_on_failure() {
+        let mut emulator = test_hle();
+        let handle = open_asset(&mut emulator);
+        assert_eq!(call_service(&mut emulator, 0x08b4, [handle, 1, 2]), 1);
+        assert_eq!(
+            call_service(&mut emulator, 0x08b4, [handle, 0, 1]),
+            u32::MAX
+        );
+        assert_eq!(
+            call_service(&mut emulator, 0x08b4, [handle, 3, 0]),
+            u32::MAX
+        );
+        assert_eq!(
+            call_service(&mut emulator, 0x08b4, [handle, 3, 2]),
+            u32::MAX
+        );
+        let read = call_service(&mut emulator, 0x08a8, [handle, ASSET_BUFFER, 1]);
+        assert_eq!(read, 1);
+        assert_eq!(emulator.bus.read_u8(ASSET_BUFFER).unwrap(), b'B');
+        assert_eq!(call_service(&mut emulator, 0x08b4, [handle, 0, 0]), 0);
+        assert_eq!(emulator.bus.read_u32(0xa004_2bfc).unwrap(), 0);
+        assert_eq!(call_service(&mut emulator, 0x08b4, [0, 0, 0]), u32::MAX);
+    }
+
+    #[test]
     fn hle_card_interrupt_pause_preserves_timer_selection_across_save_state() {
         let mut emulator = test_hle();
         emulator.bus.write_u32(0x0816_0000, 0x8800_0000).unwrap();

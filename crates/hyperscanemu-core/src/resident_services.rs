@@ -108,6 +108,7 @@ pub mod entry {
     pub const TICKS_GET: u32 = 0x0a94;
     pub const FILE_OPEN: u32 = 0x089c;
     pub const FILE_READ: u32 = 0x08a8;
+    pub const FILE_SEEK: u32 = 0x08b4;
     pub const FILE_CLOSE: u32 = 0x08c0;
     pub const PAD_CONFIGURE: u32 = 0x08f0;
     pub const PAD_READ: u32 = 0x08fc;
@@ -379,6 +380,7 @@ impl ResidentServices {
                 | entry::TICKS_GET2
                 | entry::FILE_OPEN
                 | entry::FILE_READ
+                | entry::FILE_SEEK
                 | entry::FILE_CLOSE
                 | entry::PAD_CONFIGURE
                 | entry::PAD_READ
@@ -469,6 +471,17 @@ impl ResidentServices {
                 let length = cpu.register(6).unwrap_or(0);
                 let read = self.read_file(bus, disc, entry, handle, buffer, length)?;
                 cpu.set_register(4, read)?;
+                self.return_register(cpu, entry)
+            }
+            entry::FILE_SEEK => {
+                let handle = cpu.register(4).unwrap_or(0);
+                let offset = cpu.register(5).unwrap_or(0);
+                let origin = cpu.register(6).unwrap_or(0);
+                let position = self.seek_file(handle, offset, origin);
+                if let Some(position) = position {
+                    bus.write_u32(0xa004_2bfc, position)?;
+                }
+                cpu.set_register(4, position.unwrap_or(u32::MAX))?;
                 self.return_register(cpu, entry)
             }
             entry::FILE_CLOSE => {
@@ -1097,6 +1110,21 @@ impl ResidentServices {
             );
         }
         Ok(copied)
+    }
+
+    fn seek_file(&mut self, handle: u32, offset: u32, origin: u32) -> Option<u32> {
+        let file = self
+            .files
+            .get_mut(handle.checked_sub(1)? as usize)?
+            .as_mut()?;
+        let position = match origin {
+            0 if offset <= file.size => offset,
+            // The firmware rejects relative seeks.
+            0 | 1 => return None,
+            _ => file.size.checked_sub(offset)?,
+        };
+        file.pos = position;
+        Some(position)
     }
 
     fn close_file(&mut self, handle: u32) -> bool {
