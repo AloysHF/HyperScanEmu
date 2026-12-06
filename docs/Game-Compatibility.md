@@ -19,8 +19,14 @@ output from all eight tested disc revisions across five retail titles.
 
 The libretro core also ran IWL (USE2) for 300 frames with no system
 directory and successfully saved and restored its state.
-Full gameplay, game-specific audio and controller behavior, and RFID
-save/load flows still need qualification before HLE can replace firmware boot.
+
+Longer 3600-frame standalone runs used one revision per title and
+scripted Start and Green button presses. Ben 10 and IWL displayed their
+main menus. Spider-Man displayed its loading screen, and Marvel Heroes
+and X-Men displayed opening graphics. All five produced nonzero
+44.1 kHz stereo PCM samples. Complete gameplay, audio accuracy, and
+RFID save/load flows still need qualification before HLE can replace
+firmware boot.
 
 ## Firmware (LLE) boot
 
