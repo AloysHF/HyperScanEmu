@@ -175,6 +175,7 @@ impl CdServo {
                 let target = LEAD_IN_SECTORS + self.seek_lba.saturating_sub(150);
                 self.seek_remaining = Some(seek_delay_cycles(target.abs_diff(self.current_sector)));
                 self.current_sector = target;
+                self.frame_found = false;
                 self.phase = 0;
             }
             0x48 => self.seek_minute = value as u8,
@@ -229,6 +230,28 @@ impl CdServo {
         self.skip = state.skip;
         self.speed = state.speed;
         self.frame_found = state.frame_found;
+    }
+
+    pub(crate) fn initialize_game_handoff(&mut self, program_lba: u32, program_sectors: u32) {
+        // The latched seek address remains at HYPER.EXE's start while the DMA
+        // and optical positions advance past the file and two extra sectors.
+        let seek_start = program_lba + 150;
+        self.seek_minute = binary_to_bcd(seek_start / (60 * 75));
+        self.seek_second = binary_to_bcd((seek_start / 75) % 60);
+        self.seek_frame = binary_to_bcd(seek_start % 75);
+        let next_lba = program_lba + program_sectors + 2;
+        self.set_servo_state(CdServoState {
+            current_sector: LEAD_IN_SECTORS + next_lba,
+            seek_lba: next_lba + 150,
+            skip: 2,
+            speed: 2,
+            frame_found: false,
+        });
+        // The BIOS seek has completed. No completed DMA is queued by HLE.
+        self.seek_remaining = None;
+        self.pending_dma = None;
+        self.phase = 0;
+        self.dsp_data = 8;
     }
 
     pub(crate) fn complete_dma(&mut self, next_pointer: u32) {
@@ -778,7 +801,9 @@ mod tests {
         servo.write(0x64, 0x9ff).unwrap();
         servo.write(0x68, 0x100).unwrap();
         servo.write(0x6c, 2_352).unwrap();
+        servo.frame_found = true;
         servo.write(0x44, 0).unwrap();
+        assert!(!servo.frame_found());
 
         // The seek (7500 sectors from the disc start) takes ~111 ms before
         // delivery starts; one 200 ms tick spans it and delivers the sector.

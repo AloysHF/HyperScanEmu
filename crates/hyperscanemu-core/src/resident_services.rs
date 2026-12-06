@@ -4,8 +4,8 @@
 //! interrupt dispatcher (vector slots at `0x200 + source * 4`), a set of
 //! small API services entered through trampolines at fixed addresses, and
 //! shared data fields that games read directly. Without firmware those
-//! regions are zero, so this module reproduces the measured behavior of
-//! every service retail titles actually call:
+//! regions are empty, so this module implements the measured portions of
+//! the resident runtime that retail titles use:
 //!
 //! - service calls are intercepted before the fetch and executed natively;
 //! - interrupt delivery calls the game-registered handler with the same
@@ -18,7 +18,8 @@
 use crate::{
     iso9660,
     state::{StateReader, StateWriter},
-    Bus, DiscImage, EmulatorError, Score7, CARD_SIZE,
+    Bus, DiscImage, EmulatorError, Score7, CARD_SIZE, PPU_INTERRUPT_SOURCE, SPU_INTERRUPT_SOURCE,
+    TIMER_INTERRUPT_SOURCE,
 };
 
 /// Context pointer every service trampoline installs in `r28`.
@@ -27,17 +28,18 @@ pub const FIRMWARE_CONTEXT: u32 = 0xa004_5140;
 pub const GAME_IMAGE_START: u32 = 0x0009_0000;
 /// Start of the resident region (exception vector page).
 pub const RESIDENT_START: u32 = 0x0000_0200;
-/// Unused interrupt vector slot used as the native handler return address.
+/// Native return address for the SPU callback.
 pub const IRQ_RETURN_MAGIC: u32 = 0x0000_027c;
 /// Return address handed to the VBlank handler: the native continuation
 /// that performs the firmware's post-VBlank bookkeeping.
 pub const VBLANK_CONTINUATION_MAGIC: u32 = 0x0000_0278;
 /// Park address while a blocking service waits for its wake condition.
 pub const BLOCKED_MAGIC: u32 = 0x0000_0274;
-/// Firmware counter the delay service sleeps against, advanced by the
-/// timer ISR chain (r28-relative 0xa0045140-0x3d7c).
+/// Native return address for the Timer 2 callback.
+pub const TIMER2_CONTINUATION_MAGIC: u32 = 0x0000_0270;
+/// Counter used to pace native card-reader initialization.
 pub const DELAY_TICKS: u32 = 0xa004_13c4;
-/// The delay service sleeps until ten delay ticks have passed.
+/// Allow the card reader ten ticks to settle after resetting the protocol.
 const DELAY_TICKS_PER_SLEEP: u32 = 10;
 /// Version returned by the OS version service (measured).
 pub const OS_VERSION: u32 = 21;
@@ -47,18 +49,19 @@ pub const OS_VERSION: u32 = 21;
 pub mod bios_field {
     /// Frame counter incremented by the frame-tick service (0xc500).
     pub const FRAME_TICKS: u32 = 0xa004_14d4;
-    /// System tick counter read by service 0xa94, bumped per timer IRQ.
+    /// System tick counter read by service 0xa94, incremented by Timer 0.
     pub const TICKS: u32 = 0xa004_1434;
     /// VBlank handler slot written by service 0xa4c.
     pub const VBLANK_HANDLER: u32 = 0xa004_16c0;
-    /// Secondary handler slot written by service 0xa88.
-    pub const HANDLER_SLOT_2: u32 = 0xa004_16d4;
+    /// Timer 2 callback slot written by service 0xa58.
+    pub const TIMER2_HANDLER: u32 = 0xa004_16c4;
+    /// SPU callback slot written by service 0xa88.
+    pub const SPU_HANDLER: u32 = 0xa004_16d4;
     /// Mode fields written by service 0xa1c.
     pub const MODE_FIELD: u32 = 0xa004_12a4;
     pub const MODE_FIELD_2: u32 = 0xa004_12a8;
     pub const MODE_FLAG: u32 = 0xa004_2b70;
-    /// The game's sprite list (copied to the PPU sprite RAM per frame) and
-    /// its word-count limit.
+    /// Staged sprite descriptors published by the default VBlank handler.
     pub const SPRITE_LIST: u32 = 0xa004_76b0;
     pub const SPRITE_LIST_LIMIT: u32 = 0xa004_14dc;
     /// The game's runtime sprite list (filled by the game's compiler).
@@ -69,15 +72,25 @@ pub mod bios_field {
 const PPU_FRAME_SERVICE_REG: u32 = 0x0801_0084;
 /// Sprite hardware config the firmware sprite manager publishes per frame.
 const SPRITE_CONFIG: u32 = 0x0801_0008;
-const SPRITE_CONFIG_VALUE: u32 = 0x1ff;
-/// The game's sprite list and limit in the firmware data area.
-const SPRITE_RAM_WORDS: u32 = 0x400;
+const SPRITE_UPDATE_PENDING: u32 = 0xa004_14d0;
+const CHARACTER_PALETTE_PENDING: u32 = 0xa004_14e0;
+const SPRITE_PALETTE_PENDING: u32 = 0xa004_14e4;
+const VIDEO_UPDATE_BUSY: u32 = 0xa004_2a30;
+const VIDEO_UPDATE_LOCK: u32 = 0xa004_2a34;
+const PALETTE_WORDS: u32 = 0x200;
+const MAX_SPRITE_DESCRIPTORS: i32 = 0x200;
 
-/// Interrupt source numbers from `devices.rs`.
-const TIMER_SOURCE: u8 = 56;
+const TIMER0_CONTROL: u32 = 0x0816_0000;
+const TIMER1_CONTROL: u32 = 0x0816_1000;
+const TIMER2_CONTROL: u32 = 0x0816_2000;
+const TIMER2_GATE: u32 = 0x0821_0074;
+const TIMER_OVERFLOW: u32 = 1 << 26;
+const TIMER_ACK: u32 = 0x8c00_0000;
+const DAC_ACK: u32 = 0xc007;
 const FILE_SLOTS: usize = 32;
 const IRQ_FRAME_SLOTS: usize = 64;
-const STATE_VERSION: u32 = 1;
+const LEGACY_STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
 
 /// Service entry points (physical DRAM addresses), measured from retail
 /// titles and the resident firmware image.
@@ -85,15 +98,13 @@ pub mod entry {
     pub const OS_VERSION: u32 = 0x0b18;
     pub const MODE_SET: u32 = 0x0a1c;
     pub const VBLANK_REGISTER: u32 = 0x0a4c;
-    pub const HANDLER_REGISTER: u32 = 0x0a88;
+    pub const SPU_REGISTER: u32 = 0x0a88;
     pub const TICKS_GET: u32 = 0x0a94;
     pub const FILE_OPEN: u32 = 0x089c;
     pub const FILE_READ: u32 = 0x08a8;
     pub const FILE_CLOSE: u32 = 0x08c0;
     pub const FILE_INFO: u32 = 0x0908;
     pub const FILE_QUERY: u32 = 0x0914;
-    /// Frame-pacing wait on the firmware delay counter.
-    pub const DELAY: u32 = 0x080c;
     /// Filesystem status query returning BIOS data-area pointers.
     pub const FS_STATUS: u32 = 0x08fc;
     /// Filesystem mode configuration (mode 1-4 plus a context value).
@@ -105,27 +116,20 @@ pub mod entry {
     pub const MODE_QUERY: u32 = 0x0a28;
     /// Tick counter read (same counter as 0xa94's slot at 0x1434).
     pub const TICKS_GET2: u32 = 0x0a9a;
-    /// USB-controller configuration write (256 to 0x081b_00dc).
-    pub const USB_CONFIG: u32 = 0x0a58;
+    /// Register a Timer 2 callback and its reload value, or stop the timer.
+    pub const TIMER2_REGISTER: u32 = 0x0a58;
     /// MIU/PPU DMA setup writing measured register windows.
     pub const DMA_SETUP: u32 = 0x0b00;
     /// Memory-control unlock sequence plus a status query.
     pub const MEM_CONTROL: u32 = 0x08e4;
     pub const FRAME_TICK: u32 = 0xc500;
-    // Card reader cluster, fully disassembled from the resident BIOS:
-    // 0x810 -> a0019760 reader init, 0x814 -> a001a990 power on, 0x818 ->
-    // a001aa18 power off, 0x81c -> a001aa44 presence (0x80000000|byte or 0),
-    // 0x820 -> a001aa90 get UID (u32 from context bytes), 0x824 ->
-    // a001aad4 block read (returns the context buffer pointer 0xa0042af0),
-    // 0x828 -> a001ab88 block write (source pointer, card address, length;
-    // returns 1 complete / 0 failed).
-    pub const CARD_READER_INIT: u32 = 0x0810;
-    pub const CARD_POWER_ON: u32 = 0x0814;
-    pub const CARD_POWER_OFF: u32 = 0x0818;
-    pub const CARD_PRESENCE: u32 = 0x081c;
-    pub const CARD_GET_UID: u32 = 0x0820;
-    pub const CARD_READ: u32 = 0x0824;
-    pub const CARD_WRITE: u32 = 0x0828;
+    pub const CARD_READER_INIT: u32 = 0x080c;
+    pub const CARD_POWER_ON: u32 = 0x0818;
+    pub const CARD_POWER_OFF: u32 = 0x0824;
+    pub const CARD_PRESENCE: u32 = 0x0830;
+    pub const CARD_GET_UID: u32 = 0x083c;
+    pub const CARD_READ: u32 = 0x0848;
+    pub const CARD_WRITE: u32 = 0x0854;
 }
 
 /// Why a resident-service dispatch could not be completed.
@@ -158,11 +162,13 @@ struct OpenFile {
 struct IrqFrame {
     registers: [u32; 32],
     control: [u32; 32],
+    ce: [u32; 2],
     pc: u32,
 }
 
 impl IrqFrame {
-    const STATE_SIZE: usize = (32 + 32 + 1) * 4;
+    const LEGACY_STATE_SIZE: usize = (32 + 32 + 1) * 4;
+    const STATE_SIZE: usize = Self::LEGACY_STATE_SIZE + 2 * 4;
 
     fn capture(cpu: &Score7) -> Self {
         let mut registers = [0; 32];
@@ -176,6 +182,7 @@ impl IrqFrame {
         Self {
             registers,
             control,
+            ce: cpu.ce_registers(),
             pc: cpu.pc(),
         }
     }
@@ -187,6 +194,7 @@ impl IrqFrame {
         for (index, value) in self.control.iter().enumerate() {
             let _ = cpu.set_control_register(index, *value);
         }
+        cpu.set_ce_registers(self.ce);
         cpu.set_pc(self.pc);
     }
 
@@ -195,6 +203,9 @@ impl IrqFrame {
             writer.u32(value);
         }
         writer.u32(self.pc);
+        for value in self.ce {
+            writer.u32(value);
+        }
     }
 
     fn read_state(reader: &mut StateReader<'_>) -> Result<Self, EmulatorError> {
@@ -207,6 +218,7 @@ impl IrqFrame {
             registers,
             control,
             pc: reader.u32()?,
+            ce: [reader.u32()?, reader.u32()?],
         })
     }
 }
@@ -225,12 +237,11 @@ pub struct ResidentServices {
 }
 
 impl ResidentServices {
-    pub(crate) const STATE_SIZE: usize = 4
-        + 8
-        + (1 + 4 + 4)
-        + FILE_SLOTS * (1 + 4 + 4 + 4)
-        + 4
-        + IRQ_FRAME_SLOTS * IrqFrame::STATE_SIZE;
+    const STATE_PREFIX_SIZE: usize = 4 + 8 + (1 + 4 + 4) + FILE_SLOTS * (1 + 4 + 4 + 4) + 4;
+    pub(crate) const LEGACY_STATE_SIZE: usize =
+        Self::STATE_PREFIX_SIZE + IRQ_FRAME_SLOTS * IrqFrame::LEGACY_STATE_SIZE;
+    pub(crate) const STATE_SIZE: usize =
+        Self::STATE_PREFIX_SIZE + IRQ_FRAME_SLOTS * IrqFrame::STATE_SIZE;
 
     pub fn new() -> Self {
         Self {
@@ -261,8 +272,16 @@ impl ResidentServices {
         );
     }
 
-    pub(crate) fn read_state(reader: &mut StateReader<'_>) -> Result<Self, EmulatorError> {
-        if reader.u32()? != STATE_VERSION {
+    pub(crate) fn read_state(
+        reader: &mut StateReader<'_>,
+        legacy: bool,
+    ) -> Result<Self, EmulatorError> {
+        let expected = if legacy {
+            LEGACY_STATE_VERSION
+        } else {
+            STATE_VERSION
+        };
+        if reader.u32()? != expected {
             return Err(EmulatorError::InvalidSaveState(
                 "the HLE service state version is unsupported",
             ));
@@ -299,10 +318,20 @@ impl ResidentServices {
                 "too many HLE interrupt frames",
             ));
         }
+        let frame_size = if legacy {
+            if depth != 0 {
+                return Err(EmulatorError::InvalidSaveState(
+                    "the legacy HLE state lacks CE registers for an active interrupt",
+                ));
+            }
+            IrqFrame::LEGACY_STATE_SIZE
+        } else {
+            IrqFrame::STATE_SIZE
+        };
         let irq_frames = (0..depth)
             .map(|_| IrqFrame::read_state(reader))
             .collect::<Result<_, _>>()?;
-        reader.byte_slot((IRQ_FRAME_SLOTS - depth) * IrqFrame::STATE_SIZE)?;
+        reader.byte_slot((IRQ_FRAME_SLOTS - depth) * frame_size)?;
         Ok(Self {
             carry,
             blocked,
@@ -314,7 +343,10 @@ impl ResidentServices {
 
     /// Classify a physical fetch address inside the resident region.
     pub fn classify(pc: u32) -> Option<ResidentFetch> {
-        if pc == IRQ_RETURN_MAGIC || pc == VBLANK_CONTINUATION_MAGIC {
+        if matches!(
+            pc,
+            IRQ_RETURN_MAGIC | VBLANK_CONTINUATION_MAGIC | TIMER2_CONTINUATION_MAGIC
+        ) {
             return Some(ResidentFetch::IrqReturn);
         }
         if Self::implemented_entry(pc) {
@@ -336,7 +368,7 @@ impl ResidentServices {
             entry::OS_VERSION
                 | entry::MODE_SET
                 | entry::VBLANK_REGISTER
-                | entry::HANDLER_REGISTER
+                | entry::SPU_REGISTER
                 | entry::TICKS_GET
                 | entry::TICKS_GET2
                 | entry::FILE_OPEN
@@ -344,13 +376,12 @@ impl ResidentServices {
                 | entry::FILE_CLOSE
                 | entry::FILE_INFO
                 | entry::FILE_QUERY
-                | entry::DELAY
                 | entry::FS_STATUS
                 | entry::FS_CONFIGURE
                 | entry::CRITICAL_ENTER
                 | entry::CRITICAL_LEAVE
                 | entry::MODE_QUERY
-                | entry::USB_CONFIG
+                | entry::TIMER2_REGISTER
                 | entry::DMA_SETUP
                 | entry::MEM_CONTROL
                 | entry::FRAME_TICK
@@ -379,7 +410,7 @@ impl ResidentServices {
             );
             // Card services: dump the call contract while the semantics are
             // being measured.
-            if matches!(entry, 0x818 | 0x824 | 0x830 | 0x83c | 0x848 | 0x854) {
+            if (entry::CARD_READER_INIT..=entry::CARD_WRITE).contains(&entry) {
                 let registers = (3..8)
                     .filter_map(|index| {
                         cpu.register(index)
@@ -408,9 +439,9 @@ impl ResidentServices {
                 bus.write_u32(bios_field::VBLANK_HANDLER, handler)?;
                 self.return_register(cpu, entry)
             }
-            entry::HANDLER_REGISTER => {
+            entry::SPU_REGISTER => {
                 let handler = cpu.register(4).unwrap_or(0);
-                bus.write_u32(bios_field::HANDLER_SLOT_2, handler)?;
+                bus.write_u32(bios_field::SPU_HANDLER, handler)?;
                 self.return_register(cpu, entry)
             }
             entry::TICKS_GET | entry::TICKS_GET2 => {
@@ -434,8 +465,8 @@ impl ResidentServices {
             }
             entry::FILE_CLOSE => {
                 let handle = cpu.register(4).unwrap_or(0);
-                self.close_file(entry, handle)?;
-                cpu.set_register(4, 0)?;
+                let status = if self.close_file(handle) { 0 } else { u32::MAX };
+                cpu.set_register(4, status)?;
                 self.return_register(cpu, entry)
             }
             // File-info services return success with conservative values
@@ -445,9 +476,7 @@ impl ResidentServices {
                 cpu.set_register(5, 2)?;
                 self.return_register(cpu, entry)
             }
-            // Frame-pacing delay: the measured body snapshots the delay
-            // counter and sleeps until ten ticks have passed.
-            entry::DELAY => {
+            entry::CARD_READER_INIT => {
                 let saved = bus.read_u32(DELAY_TICKS)?;
                 let return_addr = cpu.register(3).unwrap_or(0);
                 if return_addr < GAME_IMAGE_START {
@@ -456,6 +485,7 @@ impl ResidentServices {
                         target: return_addr,
                     }));
                 }
+                bus.reset_card_protocol();
                 self.blocked = Some(BlockedDelay { saved, return_addr });
                 if self.log {
                     eprintln!(
@@ -479,9 +509,18 @@ impl ResidentServices {
             }
             // USB-controller configuration: the measured body stores 256
             // into the controller's register window.
-            entry::USB_CONFIG => {
-                bus.write_u32(0x081b_00dc, 256)?;
-                cpu.set_register(4, 0)?;
+            entry::TIMER2_REGISTER => {
+                let handler = cpu.register(4).unwrap_or(0);
+                if handler == 0 {
+                    bus.write_u32(TIMER2_CONTROL, 0)?;
+                } else {
+                    bus.write_u32(TIMER2_GATE, 0)?;
+                    bus.write_u32(TIMER2_GATE, 3)?;
+                    bus.write_u32(TIMER2_CONTROL + 8, cpu.register(5).unwrap_or(0))?;
+                    bus.write_u32(TIMER2_CONTROL + 4, 0)?;
+                    bus.write_u32(TIMER2_CONTROL, TIMER_ACK)?;
+                }
+                bus.write_u32(bios_field::TIMER2_HANDLER, handler)?;
                 self.return_register(cpu, entry)
             }
             // Mode-field query: measured body returns 1 when the mode
@@ -547,11 +586,6 @@ impl ResidentServices {
             // (the BIOS bit-bangs GPIO and parses responses into its context
             // area; the native path skips the wire format). The BIOS stores
             // received frames at 0xa0042a70 and the card UID at 0xa00413e0.
-            entry::CARD_READER_INIT => {
-                bus.reset_card_protocol();
-                cpu.set_register(4, 0)?;
-                self.return_register(cpu, entry)
-            }
             entry::CARD_POWER_ON | entry::CARD_POWER_OFF => {
                 cpu.set_register(4, 0)?;
                 self.return_register(cpu, entry)
@@ -699,41 +733,49 @@ impl ResidentServices {
                 .is_some_and(|psr| psr & 1 != 0)
     }
 
-    /// Deliver a device interrupt natively: call the registered handler with
-    /// the firmware dispatcher's register conventions. Returns `false` when
-    /// no handler is registered (the interrupt is dropped, matching the
-    /// firmware's default path).
-    pub fn deliver_irq(&mut self, cpu: &mut Score7, bus: &mut Bus, source: u8) -> bool {
-        self.delivery_counts.entry(u32::from(source)).or_insert(0);
-        *self.delivery_counts.get_mut(&u32::from(source)).unwrap() += 1;
-        let count = self.delivery_counts[&u32::from(source)];
-        if self.log && (count <= 5 || count % 5000 == 1) {
-            eprintln!(
-                "[irq-count] source={source} n={}",
-                self.delivery_counts[&u32::from(source)]
-            );
+    /// Dispatch a device interrupt through its native BIOS continuation.
+    pub fn deliver_irq(
+        &mut self,
+        cpu: &mut Score7,
+        bus: &mut Bus,
+        source: u8,
+    ) -> Result<(), EmulatorError> {
+        if self.log {
+            let count = self.delivery_counts.entry(u32::from(source)).or_default();
+            *count += 1;
+            if *count <= 5 || *count % 5000 == 1 {
+                eprintln!("[irq-count] source={source} n={count}");
+            }
         }
-        if source == TIMER_SOURCE {
-            // Mirror the firmware timer ISR, which runs whether or not the
-            // game registered a handler: acknowledge the overflow and
-            // advance the counters the firmware and the delay service read.
-            const TIMER_ACK: u32 = 0x8c00_0000;
-            const TIMER1_CONTROL: u32 = 0x0816_1000;
-            let _ = bus.write_u32(TIMER1_CONTROL, TIMER_ACK);
-            const TICKS_PER_TIMER_IRQ: u32 = 1;
-            let ticks = bus.read_u32(bios_field::TICKS).unwrap_or(0);
-            let _ = bus.write_u32(bios_field::TICKS, ticks.wrapping_add(TICKS_PER_TIMER_IRQ));
-            let delay_ticks = bus.read_u32(DELAY_TICKS).unwrap_or(0);
-            let _ = bus.write_u32(DELAY_TICKS, delay_ticks.wrapping_add(1));
-        }
-        let handler_slot = match source {
-            crate::PPU_INTERRUPT_SOURCE => bios_field::VBLANK_HANDLER,
-            TIMER_SOURCE => bios_field::HANDLER_SLOT_2,
-            _ => return false,
+        let (handler_slot, return_magic) = match source {
+            PPU_INTERRUPT_SOURCE => (bios_field::VBLANK_HANDLER, VBLANK_CONTINUATION_MAGIC),
+            SPU_INTERRUPT_SOURCE => (bios_field::SPU_HANDLER, IRQ_RETURN_MAGIC),
+            TIMER_INTERRUPT_SOURCE => {
+                if bus.read_u32(TIMER1_CONTROL)? & TIMER_OVERFLOW != 0 {
+                    bus.write_u32(TIMER1_CONTROL, TIMER_ACK)?;
+                }
+                if bus.read_u32(TIMER0_CONTROL)? & TIMER_OVERFLOW != 0 {
+                    bus.write_u32(TIMER0_CONTROL, TIMER_ACK)?;
+                    let ticks = bus.read_u32(bios_field::TICKS)?;
+                    bus.write_u32(bios_field::TICKS, ticks.wrapping_add(1))?;
+                    let ticks = bus.read_u32(DELAY_TICKS)?;
+                    bus.write_u32(DELAY_TICKS, ticks.wrapping_add(1))?;
+                }
+                if bus.read_u32(TIMER2_CONTROL)? & TIMER_OVERFLOW == 0 {
+                    return Ok(());
+                }
+                (bios_field::TIMER2_HANDLER, TIMER2_CONTINUATION_MAGIC)
+            }
+            _ => return Ok(()),
         };
-        let handler = bus.read_u32(handler_slot).unwrap_or(0);
+        let handler = bus.read_u32(handler_slot)?;
         if handler < GAME_IMAGE_START {
-            return false;
+            return match source {
+                PPU_INTERRUPT_SOURCE => Self::default_vblank(bus),
+                SPU_INTERRUPT_SOURCE => bus.write_u32(crate::audio::DAC_INTERRUPT_STATUS, DAC_ACK),
+                TIMER_INTERRUPT_SOURCE => bus.write_u32(TIMER2_CONTROL, TIMER_ACK),
+                _ => unreachable!(),
+            };
         }
         if self.log {
             let captured = cpu.register(0).unwrap_or(0);
@@ -748,11 +790,6 @@ impl ResidentServices {
                 );
             }
         }
-        let return_magic = if source == crate::PPU_INTERRUPT_SOURCE {
-            VBLANK_CONTINUATION_MAGIC
-        } else {
-            IRQ_RETURN_MAGIC
-        };
         self.irq_frames.push(IrqFrame::capture(cpu));
         if self.log {
             eprintln!(
@@ -764,27 +801,59 @@ impl ResidentServices {
             );
         }
         let _ = cpu.set_register(3, return_magic);
+        let _ = cpu.set_register(4, handler);
         let _ = cpu.set_register(28, FIRMWARE_CONTEXT);
         let stack = cpu.register(0).unwrap_or(0x00ff_fff0);
         let _ = cpu.set_register(0, stack.wrapping_sub(0x100));
-        let cause = cpu.control_register(crate::cpu::CR_ECR).unwrap_or(0);
-        let _ = cpu.set_control_register(
-            crate::cpu::CR_ECR,
-            (cause & !0x00fc_0000) | (u32::from(source) << 18),
-        );
-        // Mirror the CPU's exception-entry flag shuffling.
-        let psr = cpu.control_register(crate::cpu::CR_PSR).unwrap_or(0);
-        let _ = cpu.set_control_register(crate::cpu::CR_PSR, (psr & !0x0f) | ((psr << 2) & 0x0c));
-        let flags = cpu.control_register(crate::cpu::CR_FLAGS).unwrap_or(0);
-        let _ = cpu.set_control_register(
-            crate::cpu::CR_FLAGS,
-            (flags & !0x03ff) | ((flags << 5) & 0x03e0),
-        );
+        cpu.enter_resident_interrupt(source);
         cpu.set_pc(handler);
         if self.log {
             eprintln!("[irq-deliver] source={source} handler={handler:05x}");
         }
-        true
+        Ok(())
+    }
+
+    fn default_vblank(bus: &mut Bus) -> Result<(), EmulatorError> {
+        let ticks = bus.read_u16(bios_field::FRAME_TICKS)?;
+        bus.write_u16(bios_field::FRAME_TICKS, ticks.wrapping_add(1))?;
+        if bus.read_u32(VIDEO_UPDATE_LOCK)? == 0 && bus.read_u32(VIDEO_UPDATE_BUSY)? == 0 {
+            Self::flush_palette(bus, CHARACTER_PALETTE_PENDING, 0xa004_6eb0, 0x0801_1000)?;
+            Self::flush_palette(bus, SPRITE_PALETTE_PENDING, 0xa004_86b0, 0x0801_1800)?;
+            if bus.read_u32(SPRITE_UPDATE_PENDING)? != 0 {
+                let count = bus.read_u32(bios_field::SPRITE_LIST_LIMIT)?;
+                let descriptors = (count as i32).clamp(0, MAX_SPRITE_DESCRIPTORS) as u32;
+                Self::copy_video_words(bus, bios_field::SPRITE_LIST, 0x0801_4000, descriptors * 2)?;
+                bus.write_u32(SPRITE_CONFIG, count)?;
+                bus.write_u32(SPRITE_UPDATE_PENDING, 0)?;
+            }
+        }
+        bus.write_u32(PPU_FRAME_SERVICE_REG, 1)
+    }
+
+    fn flush_palette(
+        bus: &mut Bus,
+        pending: u32,
+        source: u32,
+        destination: u32,
+    ) -> Result<(), EmulatorError> {
+        if bus.read_u32(pending)? != 0 {
+            Self::copy_video_words(bus, source, destination, PALETTE_WORDS)?;
+            bus.write_u32(pending, 0)?;
+        }
+        Ok(())
+    }
+
+    fn copy_video_words(
+        bus: &mut Bus,
+        source: u32,
+        destination: u32,
+        words: u32,
+    ) -> Result<(), EmulatorError> {
+        for offset in (0..words).map(|index| index * 4) {
+            let word = bus.read_u32(source + offset)?;
+            bus.write_u32(destination + offset, word)?;
+        }
+        Ok(())
     }
 
     /// Restore the interrupted state when a native handler returns. The
@@ -803,30 +872,23 @@ impl ResidentServices {
             );
         }
         let pc = cpu.pc() & crate::ADDRESS_MASK;
-        let frame = self.irq_frames.pop().ok_or(EmulatorError::Resident(
-            ResidentError::UnhandledResidentEntry { pc },
-        ))?;
-        let vblank_continuation = pc == VBLANK_CONTINUATION_MAGIC;
-        if vblank_continuation {
-            let ticks = bus.read_u32(bios_field::FRAME_TICKS).unwrap_or(0);
-            let _ = bus.write_u32(bios_field::FRAME_TICKS, ticks.wrapping_add(1));
-            let _ = bus.write_u32(PPU_FRAME_SERVICE_REG, 1);
-            // The firmware sprite manager runs in the per-frame chain: it
-            // copies the game's sprite list (0xa00476b0) into the PPU
-            // sprite RAM window (0x8801_4000), bounded by the limit field
-            // (measured: 14 words per frame at pc 0x15220/0x15244), and
-            // publishes the hardware config (0x1ff at pc 0x15268).
-            let limit = bus.read_u32(bios_field::SPRITE_LIST_LIMIT).unwrap_or(0);
-            let words = limit.min(SPRITE_RAM_WORDS);
-            for index in 0..words {
-                let word = bus
-                    .read_u32(bios_field::SPRITE_LIST + index * 4)
-                    .unwrap_or(0);
-                let _ = bus.write_u32(0x8801_4000 + index * 4, word);
+        let invalid_return = EmulatorError::Resident(ResidentError::UnhandledResidentEntry { pc });
+        let frame = self
+            .irq_frames
+            .last()
+            .ok_or_else(|| invalid_return.clone())?;
+        match pc {
+            VBLANK_CONTINUATION_MAGIC => {
+                let ticks = bus.read_u32(bios_field::FRAME_TICKS)?;
+                bus.write_u32(bios_field::FRAME_TICKS, ticks.wrapping_add(1))?;
+                bus.write_u32(PPU_FRAME_SERVICE_REG, 1)?;
             }
-            let _ = bus.write_u32(SPRITE_CONFIG, SPRITE_CONFIG_VALUE);
+            TIMER2_CONTINUATION_MAGIC => bus.write_u32(TIMER2_CONTROL, TIMER_ACK)?,
+            IRQ_RETURN_MAGIC => bus.write_u32(crate::audio::DAC_INTERRUPT_STATUS, DAC_ACK)?,
+            _ => return Err(invalid_return),
         }
         frame.restore(cpu);
+        self.irq_frames.pop();
         Ok(())
     }
 
@@ -990,22 +1052,11 @@ impl ResidentServices {
         Ok(copied)
     }
 
-    fn close_file(&mut self, entry: u32, handle: u32) -> Result<(), EmulatorError> {
-        let slot =
-            self.files
-                .get_mut(handle.wrapping_sub(1) as usize)
-                .ok_or(EmulatorError::Resident(ResidentError::BadFileHandle {
-                    entry,
-                    handle,
-                }))?;
-        if slot.is_none() {
-            return Err(EmulatorError::Resident(ResidentError::BadFileHandle {
-                entry,
-                handle,
-            }));
-        }
-        *slot = None;
-        Ok(())
+    fn close_file(&mut self, handle: u32) -> bool {
+        self.files
+            .get_mut(handle.wrapping_sub(1) as usize)
+            .and_then(Option::take)
+            .is_some()
     }
 }
 

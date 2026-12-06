@@ -19,7 +19,10 @@ libretro adapter ---------------------+
 - `hyperscanemu` owns host paths, CLI, window/audio devices, and headless driving.
 - `hyperscanemu-libretro` owns only the C ABI and frontend translation.
 
-The selected strategy is firmware LLE. The initial device graph is:
+The S+Core 7 interpreter and checked SPG290 hardware model are shared by
+both boot modes. Firmware LLE is the reference path for compatibility
+testing. The goal for the native HLE path is to run games through the same
+title, input, audio and persistence flows without either firmware ROM.
 
 ```text
 S+Core 7 -> checked SPG290 bus -> DRAM / SRAM / internal ROM / BIOS
@@ -57,27 +60,30 @@ firmware ROM window after the handoff; they do, however, call firmware code
 that the BIOS leaves resident in guest DRAM. The HLE path replaces those
 resident services natively (`resident_services.rs`):
 
-- interrupt dispatch: the vector table at `0x200 + source * 4` and the
-  42-entry source jump table are reproduced natively, calling the
-  game-registered handlers with the dispatcher's conventions and performing
-  the VBlank continuation (frame tick, PPU acknowledge) and the timer ISR
-  side effects (acknowledge, tick counter);
+- interrupt dispatch: Timer 0 advances the system clock, Timer 2 runs its
+  registered game callback, and the audio interrupt runs the SPU callback.
+  VBlank calls the game's callback or publishes the BIOS's pending palette
+  and sprite updates, then acknowledges the PPU. Native callbacks preserve
+  the interrupted computation registers and re-enter service dispatch when
+  returning to a firmware trampoline;
 - file API: open/read/close over ISO 9660 extents plus the filesystem
   status, mode and query services;
-- card reader: the RFID reader cluster (`0x810`-`0x828` — reader init,
-  power, presence, UID, block read/write) transacts against the inserted
-  card image directly, mirroring the disassembled BIOS flow;
-- helper services: frame pacing, DMA setup, memory-control unlock,
-  critical sections and the OS version query;
-- a generic surface covers the remaining trampoline entries so no title
-  stops on an undecoded call;
+- card reader: the RFID reader cluster (`0x80c` through `0x854`) models the
+  initialization delay, power calls, presence, UID and block read/write.
+  Data accesses use the inserted card image;
+- helper services: DMA setup, memory-control unlock, critical sections and
+  the OS version query;
 - boot state: the measured handoff MMIO register file, write-only timer
-  gates, and the post-identification CD servo state.
+  gates, and the post-identification CD servo state. The seek address
+  is derived from the executable's first sector. The spindle position and
+  next DMA sector reflect the completed executable load.
 
 HLE dispatches the modeled entry points and returns a structured diagnostic
 with the target address for unimplemented entries. Reset clears the native
 service state. HLE save states include open file handles and offsets,
-deferred interrupts, active interrupt frames, and a pending delay.
+deferred interrupts, active interrupt frames, and a pending delay. Older
+HLE states captured between callbacks can be loaded. Older states taken
+during a callback lack its saved computation registers and are rejected.
 Game compatibility still depends on which firmware services each game uses.
 
 Setting `HYPERSCANEMU_TRACE_BIOS_FETCH=1` prints the handoff snapshot

@@ -523,6 +523,10 @@ pub extern "C" fn retro_unserialize(data: *const c_void, size: usize) -> bool {
                 return false;
             }
             payload
+        } else if emulator.boot_mode() == BootMode::Hle
+            && payload.len() == Emulator::LEGACY_HLE_STATE_SIZE
+        {
+            payload
         } else {
             let Some(payload) = payload.get(..emulator.state_size()) else {
                 log_warn("HyperScanEmu: rejecting save state: the payload is truncated");

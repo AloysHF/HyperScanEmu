@@ -122,6 +122,15 @@ impl Score7 {
         self.cycles
     }
 
+    pub(crate) fn ce_registers(&self) -> [u32; 2] {
+        [self.ce_high, self.ce_low]
+    }
+
+    pub(crate) fn set_ce_registers(&mut self, [high, low]: [u32; 2]) {
+        self.ce_high = high;
+        self.ce_low = low;
+    }
+
     pub fn set_control_register(&mut self, index: usize, value: u32) -> Result<(), EmulatorError> {
         let register = self
             .control
@@ -995,6 +1004,11 @@ impl Score7 {
         self.pc = (self.control[CR_EXCEPTION_VECTOR] & 0xffff_0000)
             .wrapping_add(0x200)
             .wrapping_add(u32::from(source) << shift);
+    }
+
+    pub(crate) fn enter_resident_interrupt(&mut self, source: u8) {
+        self.previous_pc = self.pc;
+        self.enter_interrupt(source);
     }
 
     fn unsupported<T>(&self, instruction: u32, width: u8) -> Result<T, EmulatorError> {

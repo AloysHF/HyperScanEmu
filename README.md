@@ -63,7 +63,8 @@ The emulator boots through HLE when both firmware files are absent or
 `--hle-boot` is passed. A partial, unreadable, or invalid firmware set
 reports a load error during automatic selection. HLE stops with a diagnostic
 when a game calls an unimplemented firmware service. See
-[Architecture](docs/Architecture.md) for the boot modes.
+[Architecture](docs/Architecture.md) for the boot modes and
+[Game Compatibility](docs/Game-Compatibility.md) for firmware-free test results.
 
 Use `--card <PATH>` to insert a 120-byte RFID card image.
 

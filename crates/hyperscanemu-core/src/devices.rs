@@ -328,7 +328,7 @@ impl Spg290Devices {
             self.timers[timer]
                 .write(offset, value)
                 .ok_or(unknown_mmio("write", address))?;
-            if !self.timers[timer].interrupt_pending() {
+            if !self.timers.iter().any(Timer::interrupt_pending) {
                 self.pending_interrupts &= !(1_u64 << TIMER_INTERRUPT_SOURCE);
             }
             return Ok(());
@@ -501,6 +501,11 @@ impl Spg290Devices {
     /// Overwrite the CD servo state (HLE boot initialization).
     pub fn set_cd_servo_state(&mut self, state: crate::CdServoState) {
         self.cd.set_servo_state(state);
+    }
+
+    pub(crate) fn initialize_cd_handoff(&mut self, program_lba: u32, program_sectors: u32) {
+        self.cd
+            .initialize_game_handoff(program_lba, program_sectors);
     }
 
     pub(crate) fn cd_command_trace(&self) -> Vec<CdCommandTrace> {

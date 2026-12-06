@@ -8,11 +8,9 @@
 //! their own exception vectors and never fetch from either firmware ROM
 //! window again.
 //!
-//! Known limitation: firmware code also stays resident in guest DRAM (an
-//! interrupt dispatcher below 0x00010000 and a CD service around
-//! 0x00028000-0x00034000) that games call at runtime. Reimplementing those
-//! services natively is tracked separately; until then the HLE boot path is
-//! the measurement and infrastructure baseline.
+//! Games still call firmware code that the BIOS leaves in guest DRAM. The
+//! native resident dispatcher handles modeled services and reports the
+//! address of unimplemented calls.
 
 use crate::{iso9660, Bus, DiscImage, EmulatorError, Score7};
 
@@ -21,7 +19,7 @@ pub const GAME_EXECUTABLE_PATH: &str = "HYPER.EXE";
 /// DRAM load address of HYPER.EXE (SDK `hyperscan_Prog.ld`, `.exception`).
 pub const GAME_LOAD_ADDRESS: u32 = 0x0009_01FC;
 /// HYPER.EXE entry point (SDK `hyperscan_Prog.ld`).
-pub const GAME_ENTRY: u32 = 0x0009_1000;
+pub const GAME_ENTRY: u32 = 0xa009_1000;
 /// Stack pointer handed to the game. The bus address mask mirrors DRAM, so
 /// pushes from this value land at the top of the 16 MiB DRAM exactly like
 /// the 0xA0FFFFxx stack window of the SDK linker script.
@@ -194,12 +192,7 @@ const HANDOFF_MMIO_REGISTERS: [(u32, &[u32]); 77] = [
     ),
     (0x08060000, &[0x000000ff]),
     (0x08060008, &[0x00000016, 0x00000000]),
-    (
-        0x08060040,
-        &[
-            0x00004813, 0x00000088, 0x00000004, 0x00000006, 0x00000004, 0x00000000,
-        ],
-    ),
+    (0x08060040, &[0x00004813, 0x00000088]),
     (
         0x08060060,
         &[0x8005d000, 0x8006feff, 0x80066c80, 0x00000940, 0x00000010],
@@ -564,6 +557,9 @@ const HANDOFF_MMIO_REGISTERS: [(u32, &[u32]); 77] = [
 /// HYPER.EXE flat into DRAM, and enter it with the measured handoff state.
 pub fn boot(cpu: &mut Score7, bus: &mut Bus, disc: &DiscImage) -> Result<(), EmulatorError> {
     let file = iso9660::find_file(disc, GAME_EXECUTABLE_PATH)?;
+    if file.size == 0 {
+        return Err(EmulatorError::InvalidDisc("the game executable is empty"));
+    }
     let bytes = iso9660::read_file(disc, file)?;
     bus.load_dram(GAME_LOAD_ADDRESS, &bytes)?;
     for (index, value) in HANDOFF_REGISTERS {
@@ -588,17 +584,7 @@ pub fn boot(cpu: &mut Score7, bus: &mut Bus, disc: &DiscImage) -> Result<(), Emu
     for timer in 0..6usize {
         let _ = bus.write_u32(0x0821_006c + (timer as u32) * 4, 1);
     }
-    // The servo state itself is internal device state, not an MMIO
-    // register: the firmware leaves the disc identified after the TOC read.
-    bus.initialize_cd_servo(crate::CdServoState {
-        current_sector: 7765,
-        seek_lba: 425,
-        skip: 2,
-        // The firmware's own driver loads at double speed; the game's raw
-        // streaming inherits this setting.
-        speed: 2,
-        frame_found: true,
-    });
+    bus.initialize_cd_handoff(file.lba, file.size.div_ceil(crate::USER_DATA_SIZE as u32));
     cpu.set_pc(GAME_ENTRY);
     Ok(())
 }
@@ -611,7 +597,7 @@ mod tests {
     #[test]
     fn handoff_contract_constants_match_the_linker_script() {
         assert_eq!(GAME_LOAD_ADDRESS, 0xA009_01FC & crate::ADDRESS_MASK);
-        assert_eq!(GAME_ENTRY, 0xA009_1000 & crate::ADDRESS_MASK);
+        assert_eq!(GAME_ENTRY, 0xA009_1000);
         // The stack pointer aliases to DRAM base; the first push wraps into
         // the top of the 16 MiB DRAM, matching the 0xA0FFFFxx stack window.
         let first_push = (GAME_STACK_POINTER - 4) & crate::ADDRESS_MASK;
@@ -651,6 +637,22 @@ mod tests {
                 *byte
             );
         }
+    }
+
+    #[test]
+    fn handoff_latches_the_executable_extent_for_a_followup_cd_command() {
+        let disc = synthetic_disc(&[("HYPER.EXE;1", &[0; 16])]);
+        let program = iso9660::find_file(&disc, GAME_EXECUTABLE_PATH).unwrap();
+        let mut cpu = Score7::new();
+        let mut bus = Bus::new_hle();
+        bus.set_disc(Some(&disc));
+        boot(&mut cpu, &mut bus, &disc).unwrap();
+        assert_eq!(bus.cd_servo_state().seek_lba, program.lba + 150 + 1 + 2);
+
+        // The game changes the DMA control bits while retaining the MSF.
+        let control = bus.read_u32(0x0806_0044).unwrap();
+        bus.write_u32(0x0806_0044, control | 4).unwrap();
+        assert_eq!(bus.cd_servo_state().seek_lba, program.lba + 150);
     }
 
     #[test]

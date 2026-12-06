@@ -438,6 +438,12 @@ impl Bus {
         self.events_dirty = true;
     }
 
+    pub(crate) fn initialize_cd_handoff(&mut self, program_lba: u32, program_sectors: u32) {
+        self.devices
+            .initialize_cd_handoff(program_lba, program_sectors);
+        self.events_dirty = true;
+    }
+
     pub fn set_disc(&mut self, disc: Option<&DiscImage>) {
         self.devices.set_disc(disc.map(DiscImage::sector_count));
         self.events_dirty = true;

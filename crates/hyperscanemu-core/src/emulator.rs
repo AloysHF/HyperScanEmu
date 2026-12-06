@@ -227,12 +227,12 @@ impl Emulator {
         self.bus
             .set_execution_context(self.cpu.pc(), self.cpu.register(3).unwrap_or(0));
         let hle = self.boot_mode == BootMode::Hle;
-        if hle && !self.resident.is_parked(self.cpu.pc()) {
-            self.dispatch_resident_fetch()?;
-        }
         let outcome = if hle && self.resident.is_parked(self.cpu.pc()) {
             // Time passes while the service sleeps.
             StepOutcome::Advanced { width: 4 }
+        } else if hle && self.dispatch_resident_fetch()? {
+            // The resulting PC needs its own resident check before fetching.
+            StepOutcome::Advanced { width: 0 }
         } else {
             self.cpu.step(&mut self.bus)?
         };
@@ -303,21 +303,26 @@ impl Emulator {
         }
     }
 
-    fn dispatch_resident_fetch(&mut self) -> Result<(), EmulatorError> {
+    fn dispatch_resident_fetch(&mut self) -> Result<bool, EmulatorError> {
         match ResidentServices::classify(self.cpu.pc() & crate::ADDRESS_MASK) {
             Some(ResidentFetch::IrqReturn) => {
-                self.resident.return_from_irq(&mut self.cpu, &mut self.bus)
+                self.resident
+                    .return_from_irq(&mut self.cpu, &mut self.bus)?;
+                Ok(true)
             }
-            Some(ResidentFetch::Service(entry)) => self.resident.handle_service(
-                &mut self.cpu,
-                &mut self.bus,
-                self.disc.as_ref(),
-                entry,
-            ),
+            Some(ResidentFetch::Service(entry)) => {
+                self.resident.handle_service(
+                    &mut self.cpu,
+                    &mut self.bus,
+                    self.disc.as_ref(),
+                    entry,
+                )?;
+                Ok(true)
+            }
             Some(ResidentFetch::Unhandled(pc)) => Err(EmulatorError::Resident(
                 ResidentError::UnhandledResidentEntry { pc },
             )),
-            None => Ok(()),
+            None => Ok(false),
         }
     }
 
@@ -333,9 +338,8 @@ impl Emulator {
                 let source = u8::try_from(source).unwrap_or(0);
                 // Delivered or dropped (no handler): the source leaves the
                 // pending set either way.
-                let _ = self
-                    .resident
-                    .deliver_irq(&mut self.cpu, &mut self.bus, source);
+                self.resident
+                    .deliver_irq(&mut self.cpu, &mut self.bus, source)?;
                 pending &= !(1_u64 << source);
             }
             self.resident.set_carry(pending);
@@ -459,6 +463,8 @@ impl Emulator {
     pub const STATE_SIZE: usize = Self::STATE_PREFIX_SIZE + Bus::STATE_SIZE + 4 + 4;
     /// Fixed payload length used by version 1 firmware-boot states.
     pub const LEGACY_LLE_STATE_SIZE: usize = Self::STATE_PREFIX_SIZE + Bus::LEGACY_STATE_SIZE;
+    /// Payload length used by the first HLE resident-state layout.
+    pub const LEGACY_HLE_STATE_SIZE: usize = Self::STATE_SIZE + ResidentServices::LEGACY_STATE_SIZE;
 
     /// Serialize the complete machine state (CPU, memory, peripherals, video
     /// output). Transient output buffers such as the audio queue are rebuilt by
@@ -488,7 +494,9 @@ impl Emulator {
     pub fn deserialize(&mut self, bytes: &[u8]) -> Result<(), EmulatorError> {
         let legacy =
             self.boot_mode == BootMode::Firmware && bytes.len() == Self::LEGACY_LLE_STATE_SIZE;
-        if !legacy && bytes.len() != self.state_size() {
+        let legacy_hle =
+            self.boot_mode == BootMode::Hle && bytes.len() == Self::LEGACY_HLE_STATE_SIZE;
+        if !legacy && !legacy_hle && bytes.len() != self.state_size() {
             return Err(EmulatorError::InvalidSaveState(
                 if bytes.len() < self.state_size() {
                     "the state buffer is truncated"
@@ -542,7 +550,7 @@ impl Emulator {
             (pc, steps)
         };
         if self.boot_mode == BootMode::Hle {
-            self.resident = ResidentServices::read_state(&mut reader)?;
+            self.resident = ResidentServices::read_state(&mut reader, legacy_hle)?;
         }
 
         self.cpu = cpu;
@@ -566,8 +574,11 @@ mod tests {
     use crate::{
         hle_boot::GAME_ENTRY,
         iso9660::test_fixtures::synthetic_disc,
-        resident_services::{entry, BLOCKED_MAGIC, DELAY_TICKS, IRQ_RETURN_MAGIC},
-        BIOS_ROM_SIZE, INTERNAL_ROM_SIZE, TIMER_INTERRUPT_SOURCE,
+        resident_services::{
+            bios_field, entry, BLOCKED_MAGIC, DELAY_TICKS, IRQ_RETURN_MAGIC,
+            TIMER2_CONTINUATION_MAGIC,
+        },
+        BIOS_ROM_SIZE, INTERNAL_ROM_SIZE, SPU_INTERRUPT_SOURCE, TIMER_INTERRUPT_SOURCE,
     };
 
     const ASSET_PATH: u32 = 0x0020_0000;
@@ -615,7 +626,7 @@ mod tests {
     fn hle_reset_clears_resident_state() {
         let mut emulator = test_hle();
         assert_eq!(open_asset(&mut emulator), 1);
-        call_service(&mut emulator, entry::DELAY, [0, 0, 0]);
+        call_service(&mut emulator, entry::CARD_READER_INIT, [0, 0, 0]);
         assert_eq!(emulator.cpu.pc(), BLOCKED_MAGIC);
 
         emulator.reset().unwrap();
@@ -643,7 +654,14 @@ mod tests {
             1
         );
         assert_eq!(emulator.bus.read_u8(ASSET_BUFFER).unwrap(), b'A');
-        call_service(&mut emulator, entry::FILE_CLOSE, [handle, 0, 0]);
+        assert_eq!(
+            call_service(&mut emulator, entry::FILE_CLOSE, [handle, 0, 0]),
+            0
+        );
+        assert_eq!(
+            call_service(&mut emulator, entry::FILE_CLOSE, [handle, 0, 0]),
+            u32::MAX
+        );
 
         let mut fresh = test_hle();
         fresh.deserialize(&saved).unwrap();
@@ -655,12 +673,29 @@ mod tests {
     }
 
     #[test]
+    fn hle_can_restore_legacy_state_without_an_active_interrupt() {
+        let mut emulator = test_hle();
+        let handle = open_asset(&mut emulator);
+        let mut state = emulator.serialize();
+        state[Emulator::STATE_SIZE..Emulator::STATE_SIZE + 4].copy_from_slice(&1_u32.to_le_bytes());
+        state.truncate(Emulator::LEGACY_HLE_STATE_SIZE);
+
+        let mut restored = test_hle();
+        restored.deserialize(&state).unwrap();
+        assert_eq!(
+            call_service(&mut restored, entry::FILE_READ, [handle, ASSET_BUFFER, 1]),
+            1
+        );
+        assert_eq!(restored.bus.read_u8(ASSET_BUFFER).unwrap(), b'A');
+    }
+
+    #[test]
     fn hle_delay_wakes_only_after_the_timer_callback_returns() {
         let mut emulator = test_hle();
         call_service(
             &mut emulator,
-            entry::HANDLER_REGISTER,
-            [TIMER_HANDLER, 0, 0],
+            entry::TIMER2_REGISTER,
+            [TIMER_HANDLER, 0xffff, 0],
         );
         let ldi_r7_1 = (1 << 25) | (7 << 20) | (6 << 17) | (1 << 1);
         emulator
@@ -671,29 +706,43 @@ mod tests {
             .cpu
             .set_control_register(crate::cpu::CR_PSR, 0)
             .unwrap();
-        call_service(&mut emulator, entry::DELAY, [0, 0, 0]);
+        call_service(&mut emulator, entry::CARD_READER_INIT, [0, 0, 0]);
         let ticks = emulator.bus.read_u32(DELAY_TICKS).unwrap();
         emulator.bus.write_u32(DELAY_TICKS, ticks + 9).unwrap();
+        emulator.bus.write_u32(0x0816_0008, 0xffff).unwrap();
+        emulator.bus.write_u32(0x0821_006c, 3).unwrap();
+        emulator.bus.write_u32(0x0821_0074, 3).unwrap();
+        emulator.bus.tick(1024).unwrap();
         emulator
             .cpu
             .set_control_register(crate::cpu::CR_PSR, 1)
             .unwrap();
-        emulator.resident.set_carry(1_u64 << TIMER_INTERRUPT_SOURCE);
+        emulator.cpu.set_ce_registers([0x1234_abcd, 0x0bad_f00d]);
 
         emulator.step().unwrap();
 
         assert_eq!(emulator.cpu.pc(), TIMER_HANDLER);
         assert_eq!(emulator.irq_frame_pcs(), [BLOCKED_MAGIC]);
+        assert_eq!(
+            emulator.cpu.control_register(crate::cpu::CR_EPC),
+            Some(BLOCKED_MAGIC)
+        );
+        assert_eq!(
+            emulator.cpu.control_register(crate::cpu::CR_ECR).unwrap() & 0x1f,
+            crate::CpuException::Interrupt as u32
+        );
         let state = emulator.serialize();
         let mut restored = test_hle();
         restored.deserialize(&state).unwrap();
         restored.step().unwrap();
         assert_eq!(restored.cpu.register(7), Some(1));
-        restored.cpu.set_pc(IRQ_RETURN_MAGIC);
+        restored.cpu.set_ce_registers([0, u32::MAX]);
+        restored.cpu.set_pc(TIMER2_CONTINUATION_MAGIC);
         restored.step().unwrap();
         assert_eq!(restored.cpu.pc(), GAME_ENTRY);
         assert!(restored.irq_frame_pcs().is_empty());
         assert_eq!(restored.cpu.control_register(crate::cpu::CR_PSR), Some(1));
+        assert_eq!(restored.cpu.ce_registers(), [0x1234_abcd, 0x0bad_f00d]);
     }
 
     #[test]
@@ -710,15 +759,156 @@ mod tests {
     }
 
     #[test]
+    fn hle_irq_return_resumes_at_the_interrupted_trampoline() {
+        let mut emulator = test_hle();
+        call_service(&mut emulator, entry::SPU_REGISTER, [TIMER_HANDLER, 0, 0]);
+        emulator.bus.write_u32(bios_field::TICKS, 41).unwrap();
+        emulator.cpu.set_register(3, GAME_ENTRY).unwrap();
+        emulator.cpu.set_pc(entry::TICKS_GET);
+        emulator
+            .resident
+            .deliver_irq(&mut emulator.cpu, &mut emulator.bus, SPU_INTERRUPT_SOURCE)
+            .unwrap();
+        emulator.cpu.set_pc(IRQ_RETURN_MAGIC);
+
+        emulator.step().unwrap();
+        assert_eq!(emulator.cpu.pc(), entry::TICKS_GET);
+        emulator.step().unwrap();
+        assert_eq!(emulator.cpu.register(4), Some(41));
+        assert_eq!(emulator.cpu.pc(), GAME_ENTRY);
+    }
+
+    #[test]
+    fn hle_timer2_service_routes_and_acknowledges_its_own_callback() {
+        const CONTROL: u32 = 0x0816_2000;
+        const OVERFLOW: u32 = 1 << 26;
+        let mut emulator = test_hle();
+        call_service(
+            &mut emulator,
+            entry::SPU_REGISTER,
+            [GAME_ENTRY + 0x200, 0, 0],
+        );
+        assert_eq!(
+            call_service(&mut emulator, 0x0a58, [TIMER_HANDLER, 0xfff8, 0]),
+            TIMER_HANDLER
+        );
+        assert_eq!(emulator.bus.read_u32(CONTROL + 8).unwrap(), 0xfff8);
+        assert_eq!(
+            emulator.bus.read_u32(bios_field::TIMER2_HANDLER).unwrap(),
+            TIMER_HANDLER
+        );
+        emulator.bus.write_u32(0x0821_0074, 3).unwrap();
+        emulator.bus.tick(1024).unwrap();
+        assert_ne!(emulator.bus.read_u32(CONTROL).unwrap() & OVERFLOW, 0);
+
+        emulator
+            .resident
+            .deliver_irq(&mut emulator.cpu, &mut emulator.bus, TIMER_INTERRUPT_SOURCE)
+            .unwrap();
+        assert_eq!(emulator.cpu.pc(), TIMER_HANDLER);
+        assert_eq!(emulator.cpu.register(3), Some(TIMER2_CONTINUATION_MAGIC));
+        assert_ne!(emulator.bus.read_u32(CONTROL).unwrap() & OVERFLOW, 0);
+
+        emulator.cpu.set_pc(TIMER2_CONTINUATION_MAGIC);
+        emulator
+            .resident
+            .return_from_irq(&mut emulator.cpu, &mut emulator.bus)
+            .unwrap();
+        assert_eq!(emulator.cpu.pc(), GAME_ENTRY);
+        assert_eq!(emulator.bus.read_u32(CONTROL).unwrap() & OVERFLOW, 0);
+        call_service(&mut emulator, entry::TIMER2_REGISTER, [0, 0, 0]);
+        assert_eq!(emulator.bus.read_u32(CONTROL).unwrap() >> 16, 0);
+        assert_eq!(
+            emulator.bus.read_u32(bios_field::TIMER2_HANDLER).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn hle_default_vblank_flushes_pending_video_updates() {
+        let mut emulator = test_hle();
+        emulator.bus.write_u32(0x0801_0080, 1).unwrap();
+        emulator
+            .bus
+            .tick(emulator.bus.cycles_until_frame_end())
+            .unwrap();
+        assert_ne!(emulator.bus.read_u32(0x0801_0084).unwrap() & 1, 0);
+        emulator.bus.write_u32(0xa004_14d4, 0x1234_ffff).unwrap();
+        emulator.bus.write_u32(0xa004_14d0, 1).unwrap();
+        emulator.bus.write_u32(0xa004_14dc, 2).unwrap();
+        emulator.bus.write_u32(0xa004_14e0, 1).unwrap();
+        emulator.bus.write_u32(0xa004_14e4, 1).unwrap();
+        emulator.bus.write_u32(0xa004_6eb0, 0x0011_0022).unwrap();
+        emulator.bus.write_u32(0xa004_86b0, 0x0033_0044).unwrap();
+        for index in 0..4 {
+            emulator
+                .bus
+                .write_u32(0xa004_76b0 + index * 4, index + 1)
+                .unwrap();
+        }
+
+        emulator
+            .resident
+            .deliver_irq(
+                &mut emulator.cpu,
+                &mut emulator.bus,
+                crate::PPU_INTERRUPT_SOURCE,
+            )
+            .unwrap();
+
+        assert_eq!(emulator.bus.read_u32(0x0801_0084).unwrap() & 1, 0);
+        assert_eq!(emulator.bus.read_u32(0xa004_14d4).unwrap(), 0x1234_0000);
+        assert_eq!(emulator.bus.read_u32(0x0801_0008).unwrap(), 2);
+        assert_eq!(emulator.bus.read_u32(0x0801_1000).unwrap(), 0x0011_0022);
+        assert_eq!(emulator.bus.read_u32(0x0801_1800).unwrap(), 0x0033_0044);
+        for index in 0..4 {
+            assert_eq!(
+                emulator.bus.read_u32(0x0801_4000 + index * 4).unwrap(),
+                index + 1
+            );
+        }
+        assert_eq!(emulator.bus.read_u32(0xa004_14d0).unwrap(), 0);
+        assert_eq!(emulator.bus.read_u32(0xa004_14e0).unwrap(), 0);
+        assert_eq!(emulator.bus.read_u32(0xa004_14e4).unwrap(), 0);
+    }
+
+    #[test]
+    fn hle_vblank_callback_keeps_game_sprite_configuration() {
+        use crate::resident_services::VBLANK_CONTINUATION_MAGIC;
+
+        let mut emulator = test_hle();
+        call_service(&mut emulator, entry::VBLANK_REGISTER, [TIMER_HANDLER, 0, 0]);
+        emulator.bus.write_u32(0x0801_0008, 7).unwrap();
+        emulator.bus.write_u32(0xa004_14d4, 0x1234_ffff).unwrap();
+        emulator.bus.write_u32(0xa004_14d0, 1).unwrap();
+        emulator.bus.write_u32(0xa004_14dc, 2).unwrap();
+        emulator
+            .resident
+            .deliver_irq(
+                &mut emulator.cpu,
+                &mut emulator.bus,
+                crate::PPU_INTERRUPT_SOURCE,
+            )
+            .unwrap();
+        assert_eq!(emulator.cpu.pc(), TIMER_HANDLER);
+        emulator.cpu.set_pc(VBLANK_CONTINUATION_MAGIC);
+
+        emulator.step().unwrap();
+        assert_eq!(emulator.bus.read_u32(0x0801_0008).unwrap(), 7);
+        assert_eq!(emulator.bus.read_u32(0xa004_14d4).unwrap(), 0x1235_0000);
+        assert_eq!(emulator.bus.read_u32(0xa004_14d0).unwrap(), 1);
+    }
+
+    #[test]
     fn hle_card_block_services_read_back_written_bytes() {
         let mut emulator = test_hle();
         emulator.insert_card(CardImage::from_bytes(&[0; crate::CARD_SIZE]).unwrap());
         emulator.bus.load_dram(ASSET_BUFFER, &[0xa5, 0x5a]).unwrap();
         assert_eq!(
-            call_service(&mut emulator, entry::CARD_WRITE, [ASSET_BUFFER, 10, 2]),
+            call_service(&mut emulator, 0x0854, [ASSET_BUFFER, 10, 2]),
             1
         );
-        let buffer = call_service(&mut emulator, entry::CARD_READ, [10, 2, 0]);
+        let buffer = call_service(&mut emulator, 0x0848, [10, 2, 0]);
         assert_eq!(emulator.bus.read_u8(buffer).unwrap(), 0xa5);
         assert_eq!(emulator.bus.read_u8(buffer + 1).unwrap(), 0x5a);
     }
@@ -730,7 +920,7 @@ mod tests {
             .cpu
             .set_control_register(crate::cpu::CR_PSR, 0)
             .unwrap();
-        call_service(&mut emulator, entry::DELAY, [0, 0, 0]);
+        call_service(&mut emulator, entry::CARD_READER_INIT, [0, 0, 0]);
         let remaining = emulator.bus.cycles_until_frame_end();
         let before = emulator.bus.frame_sequence();
 

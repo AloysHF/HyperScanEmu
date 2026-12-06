@@ -4,6 +4,26 @@ HyperScan titles ship on CD (`MODE1/2352` BIN / single-track CUE / ZIP) and may
 use 120-byte RFID save cards. Firmware and media are never distributed with the
 emulator; results below are from legally dumped local images only.
 
+## Firmware-free HLE boot
+
+With both firmware files absent, the standalone emulator produced visible
+output from all eight tested disc revisions across five retail titles.
+
+| Title | Revision | Frames | Captured output |
+|---|---|---:|---|
+| Ben 10 | USE1 and USE2 | 1800 | Cartoon Network startup logo |
+| Interstellar Wrestling League | USE1 and USE2 | 1800 / 1500 | Startup graphics |
+| Marvel Heroes | USE2 | 1800 | Game loading screen |
+| Spider-Man | USA | 1500 | HyperScan startup logo |
+| X-Men | USE and USE2 | 1800 / 1500 | Opening animation |
+
+The libretro core also ran IWL (USE2) for 300 frames with no system
+directory and successfully saved and restored its state.
+Full gameplay, game-specific audio and controller behavior, and RFID
+save/load flows still need qualification before HLE can replace firmware boot.
+
+## Firmware (LLE) boot
+
 Each package was tested by running `scripts/batch-screenshots.ps1` (headless
 `--screenshot`) for **1800 frames** and classifying the captured PNG. This
 matrix records **boot progress**, not full gameplay certification. Title, menu,
