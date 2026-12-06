@@ -85,6 +85,7 @@ pub struct Spg290Devices {
     timer_clock_select: u32,
     clock_registers: [u32; CLOCK_REGISTER_COUNT],
     pending_interrupts: u64,
+    trace_service_calls: bool,
 }
 
 impl Default for Spg290Devices {
@@ -118,6 +119,7 @@ impl Spg290Devices {
             timer_clock_select: 0,
             clock_registers: [0; CLOCK_REGISTER_COUNT],
             pending_interrupts: 0,
+            trace_service_calls: std::env::var_os(crate::SERVICE_TRACE_ENV_VAR).is_some(),
         }
     }
 
@@ -362,7 +364,7 @@ impl Spg290Devices {
         }
         for timer in &mut self.timers {
             if timer.tick(cpu_cycles)? {
-                if std::env::var_os("HYPERSCANEMU_TRACE_SERVICE_CALLS").is_some() {
+                if self.trace_service_calls {
                     static TIMER_RAISES: std::sync::atomic::AtomicU32 =
                         std::sync::atomic::AtomicU32::new(0);
                     let n = TIMER_RAISES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -378,9 +380,7 @@ impl Spg290Devices {
 
     pub fn take_pending_interrupts(&mut self) -> u64 {
         let taken = std::mem::take(&mut self.pending_interrupts);
-        if std::env::var_os("HYPERSCANEMU_TRACE_SERVICE_CALLS").is_some()
-            && taken & (1_u64 << 56) != 0
-        {
+        if self.trace_service_calls && taken & (1_u64 << TIMER_INTERRUPT_SOURCE) != 0 {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n < 5 || n.is_multiple_of(200) {

@@ -124,8 +124,8 @@ impl Score7 {
     fn service_register_dump(&self) -> String {
         use std::fmt::Write as _;
         let mut text = String::new();
-        for index in 0..8 {
-            let _ = write!(text, "r{index}={:08x} ", self.registers[index]);
+        for (index, register) in self.registers[..8].iter().enumerate() {
+            let _ = write!(text, "r{index}={register:08x} ");
         }
         let _ = write!(
             text,

@@ -1,9 +1,10 @@
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use hyperscanemu_core::{CdCommandKind, Emulator, StepOutcome};
+use hyperscanemu_core::{CdCommandKind, Emulator, EmulatorError, StepOutcome};
 use hyperscanemu_media::load_disc;
 
 mod audio_output;
@@ -99,102 +100,18 @@ fn run_headless(
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|interval| *interval != 0);
-    let run_result = (1..=frames).try_for_each(|frame| {
-        emulator.run_frame()?;
+    for frame in 1..=frames {
+        if let Err(error) = emulator.run_frame() {
+            report_headless_fault(&emulator, &error);
+            return Err(error.into());
+        }
         if trace_interval.is_some_and(|interval| frame % interval == 0) {
-            let cd = emulator.cd_servo_state();
-            eprintln!(
-                "frame {frame}: PC {:08x}, CD sector {}, seek {}, skip {}, speed {}x, found {}",
-                emulator.cpu().pc(),
-                cd.current_sector,
-                cd.seek_lba,
-                cd.skip,
-                cd.speed,
-                cd.frame_found,
-            );
-            if std::env::var_os("HYPERSCANEMU_PLAYBACK_TRACE").is_some() {
-                let pointer = emulator.bus().read_u32(0xa015_1040).unwrap_or(0);
-                let mut words = Vec::new();
-                for index in 0..24 {
-                    let value = emulator
-                        .bus()
-                        .read_u32(pointer.wrapping_add(index * 4))
-                        .unwrap_or(0);
-                    words.push(format!("{:08x}", value));
-                }
-                eprintln!("  ctx@{pointer:08x}: {}", words.join(" "));
-            }
+            trace_headless_frame(&emulator, frame);
         }
-        Ok(())
-    });
-    if let Err(error) = run_result {
-        let registers = (0..32)
-            .filter_map(|index| {
-                let value = emulator.cpu().register(index)?;
-                (value != 0).then_some(format!("r{index}={value:08x}"))
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        eprintln!("fault at frame PC {:08x}: {}", emulator.cpu().pc(), error);
-        eprintln!("occurrence of dump target: {}", emulator.state_occurrence());
-        eprintln!("registers: {registers}");
-        if let Some(path) = std::env::var_os("HYPERSCANEMU_STATE_DUMP_PATH") {
-            let _ = fs::write(Path::new(&path), emulator.serialize());
-        }
-        if let Some(path) = std::env::var_os("HYPERSCANEMU_RESIDENT_DATA_DUMP") {
-            let samples = emulator.resident_data_samples();
-            let mut text = String::new();
-            for ((pc, address), value) in samples {
-                text.push_str(&format!(
-                    "{pc:08x} {address:06x} {value:02x}
-"
-                ));
-            }
-            let _ = fs::write(Path::new(&path), text);
-        }
-        return Err(error);
     }
     print_uart(&mut emulator);
     print_run_summary(&emulator, frames)?;
-    if let Some(summary) = emulator.bios_activity_summary() {
-        println!("{summary}");
-    }
-    if std::env::var_os("HYPERSCANEMU_PC_PROFILE").is_some() {
-        for (address, count) in emulator.bus().mmio_read_summary() {
-            println!("[mmio-profile] {address:08x} {count}");
-        }
-    }
-    if std::env::var_os("HYPERSCANEMU_PC_PROFILE").is_some() {
-        for (pc, count) in emulator.pc_profile_summary() {
-            println!("[pc-profile] {pc:08x} {count}");
-        }
-    }
-    if let Some(path) = std::env::var_os("HYPERSCANEMU_FINAL_DRAM_DUMP") {
-        let dram = emulator.bus().dram_contents();
-        let path = Path::new(&path);
-        fs::write(path, dram).with_context(|| format!("failed to write {}", path.display()))?;
-        println!("wrote final DRAM dump to {}", path.display());
-    }
-    if let Some(path) = std::env::var_os("HYPERSCANEMU_RESIDENT_DATA_DUMP") {
-        let samples = emulator.resident_data_samples();
-        let mut text = String::new();
-        for ((pc, address), value) in samples {
-            text.push_str(&format!(
-                "{pc:08x} {address:06x} {value:02x}
-"
-            ));
-        }
-        let path = Path::new(&path);
-        fs::write(path, text).with_context(|| format!("failed to write {}", path.display()))?;
-        println!("wrote resident data samples to {}", path.display());
-    }
-    if let Some(path) = std::env::var_os("HYPERSCANEMU_HANDOFF_DRAM_DUMP") {
-        if let Some(dram) = emulator.take_handoff_dram() {
-            let path = Path::new(&path);
-            fs::write(path, dram).with_context(|| format!("failed to write {}", path.display()))?;
-            println!("wrote handoff DRAM dump to {}", path.display());
-        }
-    }
+    dump_headless_diagnostics(&mut emulator)?;
     if let Some(path) = output {
         let (width, height) = emulator.display_size();
         fs::write(path, encode_ppm(emulator.framebuffer(), width, height))
@@ -206,6 +123,92 @@ fn run_headless(
         println!("wrote screenshot to {}", path.display());
     }
     Ok(())
+}
+
+fn trace_headless_frame(emulator: &Emulator, frame: u64) {
+    let cd = emulator.cd_servo_state();
+    eprintln!(
+        "frame {frame}: PC {:08x}, CD sector {}, seek {}, skip {}, speed {}x, found {}",
+        emulator.cpu().pc(),
+        cd.current_sector,
+        cd.seek_lba,
+        cd.skip,
+        cd.speed,
+        cd.frame_found,
+    );
+    if std::env::var_os("HYPERSCANEMU_PLAYBACK_TRACE").is_some() {
+        let pointer = emulator.bus().read_u32(0xa015_1040).unwrap_or(0);
+        let mut words = Vec::new();
+        for index in 0..24 {
+            let value = emulator
+                .bus()
+                .read_u32(pointer.wrapping_add(index * 4))
+                .unwrap_or(0);
+            words.push(format!("{:08x}", value));
+        }
+        eprintln!("  ctx@{pointer:08x}: {}", words.join(" "));
+    }
+}
+
+fn report_headless_fault(emulator: &Emulator, error: &EmulatorError) {
+    let registers = (0..32)
+        .filter_map(|index| {
+            let value = emulator.cpu().register(index)?;
+            (value != 0).then_some(format!("r{index}={value:08x}"))
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    eprintln!("fault at frame PC {:08x}: {}", emulator.cpu().pc(), error);
+    eprintln!("occurrence of dump target: {}", emulator.state_occurrence());
+    eprintln!("registers: {registers}");
+    if let Some(path) = std::env::var_os("HYPERSCANEMU_STATE_DUMP_PATH") {
+        let _ = fs::write(Path::new(&path), emulator.serialize());
+    }
+    if let Some(path) = std::env::var_os("HYPERSCANEMU_RESIDENT_DATA_DUMP") {
+        let _ = write_resident_samples(emulator, Path::new(&path));
+    }
+}
+
+fn dump_headless_diagnostics(emulator: &mut Emulator) -> Result<()> {
+    if let Some(summary) = emulator.bios_activity_summary() {
+        println!("{summary}");
+    }
+    if std::env::var_os("HYPERSCANEMU_PC_PROFILE").is_some() {
+        for (address, count) in emulator.bus().mmio_read_summary() {
+            println!("[mmio-profile] {address:08x} {count}");
+        }
+        for (pc, count) in emulator.pc_profile_summary() {
+            println!("[pc-profile] {pc:08x} {count}");
+        }
+    }
+    if let Some(path) = std::env::var_os("HYPERSCANEMU_FINAL_DRAM_DUMP") {
+        let dram = emulator.bus().dram_contents();
+        let path = Path::new(&path);
+        fs::write(path, dram).with_context(|| format!("failed to write {}", path.display()))?;
+        println!("wrote final DRAM dump to {}", path.display());
+    }
+    if let Some(path) = std::env::var_os("HYPERSCANEMU_RESIDENT_DATA_DUMP") {
+        let path = Path::new(&path);
+        write_resident_samples(emulator, path)
+            .with_context(|| format!("failed to write {}", path.display()))?;
+        println!("wrote resident data samples to {}", path.display());
+    }
+    if let Some(path) = std::env::var_os("HYPERSCANEMU_HANDOFF_DRAM_DUMP") {
+        if let Some(dram) = emulator.take_handoff_dram() {
+            let path = Path::new(&path);
+            fs::write(path, dram).with_context(|| format!("failed to write {}", path.display()))?;
+            println!("wrote handoff DRAM dump to {}", path.display());
+        }
+    }
+    Ok(())
+}
+
+fn write_resident_samples(emulator: &Emulator, path: &Path) -> std::io::Result<()> {
+    let mut text = String::new();
+    for ((pc, address), value) in emulator.resident_data_samples() {
+        let _ = writeln!(text, "{pc:08x} {address:06x} {value:02x}");
+    }
+    fs::write(path, text)
 }
 
 fn trace(system_dir: &Path, steps: u64) -> Result<()> {

@@ -23,11 +23,11 @@ system/hyperscanemu/hyperscan.bin  1048576 bytes
 ```
 
 The directory and file names are case-sensitive. No other location or name is
-searched. The firmware is optional: when both files are missing, or when
-`--hle-boot` is passed, the emulator boots the game directly through the HLE
-path (see [Architecture](Architecture.md)). Retail games additionally call
-firmware-resident services in DRAM, so the dumped firmware remains the
-recommended way to play.
+searched. With both firmware files absent, the emulator boots the game
+through HLE. A partial, unreadable, or invalid firmware set reports a load
+error. Pass `--hle-boot` to select HLE explicitly and bypass firmware
+discovery. See [Architecture](Architecture.md) for the boot modes and HLE
+compatibility limits.
 
 ## Synopsis
 

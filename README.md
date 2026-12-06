@@ -59,11 +59,11 @@ system/hyperscanemu/spg290.bin       32768 bytes
 system/hyperscanemu/hyperscan.bin  1048576 bytes
 ```
 
-Firmware is optional: when the files are missing, or `--hle-boot` is passed,
-the emulator boots the game directly through the HLE boot path (see
-[Architecture](docs/Architecture.md)). Retail games additionally call
-firmware-resident services in DRAM, so the dumped firmware remains the
-recommended way to play.
+The emulator boots through HLE when both firmware files are absent or
+`--hle-boot` is passed. A partial, unreadable, or invalid firmware set
+reports a load error during automatic selection. HLE stops with a diagnostic
+when a game calls an unimplemented firmware service. See
+[Architecture](docs/Architecture.md) for the boot modes.
 
 See the [Standalone Emulator](docs/Standalone-Emulator.md) guide for options,
 keyboard controls, headless capture, and diagnostic CLI workflows.
@@ -79,8 +79,8 @@ legally dumped firmware in the frontend system directory:
 ```
 
 The folder and file names are case-sensitive and the loader never searches
-other locations. The firmware is optional: without it the core boots through
-the HLE path, though retail games may still need firmware-resident services.
+other locations. The core boots through HLE when both files are absent.
+Partial, unreadable, or invalid firmware sets report a load error.
 
 See the [RetroArch Core](docs/RetroArch-Core.md) guide for installation,
 loading content, and current limitations. Mobile and TV targets:

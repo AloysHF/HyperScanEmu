@@ -558,11 +558,13 @@ pub unsafe extern "C" fn retro_load_game(game: *const RetroGameInfo) -> bool {
             return fail("HyperScan: this frontend does not support XRGB8888 video.");
         }
 
-        let root = match firmware_root() {
-            Ok(root) => root,
-            Err(error) => return fail(&firmware_location_error(&error)),
+        let firmware = match firmware_root() {
+            Some(root) => match firmware::load_optional(&root) {
+                Ok(firmware) => firmware,
+                Err(error) => return fail(&firmware_location_error(&root, &error.to_string())),
+            },
+            None => None,
         };
-        let firmware = firmware::load(&root).ok();
         let disc = match load_disc(&path) {
             Ok(disc) => disc,
             Err(error) => {
@@ -596,15 +598,13 @@ pub unsafe extern "C" fn retro_load_game(game: *const RetroGameInfo) -> bool {
 }
 
 /// Explain where the core looked for its firmware and what it needs.
-fn firmware_location_error(detail: &str) -> String {
-    let location = match firmware_root() {
-        Ok(root) => root.join(firmware::FIRMWARE_DIR).display().to_string(),
-        Err(_) => "(frontend did not report a system directory)".to_owned(),
-    };
+fn firmware_location_error(root: &std::path::Path, detail: &str) -> String {
+    let directory = root.join(firmware::FIRMWARE_DIR);
     format!(
         "HyperScan: cannot load firmware.\n{detail}\n\n\
          Copy spg290.bin ({INTERNAL_ROM_SIZE} bytes) and \
-         hyperscan.bin ({BIOS_ROM_SIZE} bytes) into:\n{location}"
+         hyperscan.bin ({BIOS_ROM_SIZE} bytes) into:\n{}",
+        directory.display()
     )
 }
 
@@ -715,17 +715,16 @@ unsafe fn c_path(path: *const c_char) -> Option<PathBuf> {
 ///
 /// EmulatorJS extracts archives into the wasm filesystem root and does not
 /// report a RetroArch system directory, so `/` is the root there.
-fn firmware_root() -> Result<PathBuf, String> {
+fn firmware_root() -> Option<PathBuf> {
     #[cfg(target_os = "emscripten")]
     {
-        Ok(PathBuf::from("/"))
+        Some(PathBuf::from("/"))
     }
     #[cfg(not(target_os = "emscripten"))]
     {
         // SAFETY: the environment callback is only called with the documented
         // GET_SYSTEM_DIRECTORY payload.
         unsafe { system_directory() }
-            .ok_or_else(|| "the frontend did not report a system directory".to_owned())
     }
 }
 

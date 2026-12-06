@@ -19,13 +19,11 @@ pub(crate) fn load_firmware(system_dir: &Path, force_hle: bool) -> Result<Option
     if force_hle {
         return Ok(None);
     }
-    match hyperscanemu_core::firmware::load(system_dir) {
-        Ok(firmware) => Ok(Some(firmware)),
-        Err(error) => {
-            eprintln!("note: firmware unavailable ({error}); booting through HLE");
-            Ok(None)
-        }
+    let firmware = hyperscanemu_core::firmware::load_optional(system_dir)?;
+    if firmware.is_none() {
+        eprintln!("note: firmware files are absent; booting through HLE");
     }
+    Ok(firmware)
 }
 
 pub(crate) fn run(options: PlayOptions) -> Result<()> {

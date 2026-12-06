@@ -44,8 +44,8 @@ The machine boots one of two ways:
   interpreter executes the real BIOS from reset at `0x9f000000`. The BIOS
   initializes the peripherals, reads the disc TOC, loads `HYPER.EXE` flat to
   `0xa00901fc` and enters it at `0xa0091000`.
-- **HLE boot (`--hle-boot`, or automatically when the firmware files are
-  missing).** The core reproduces the measured BIOS-to-game handoff state
+- **HLE boot (`--hle-boot`, or automatically when both firmware files are
+  absent).** The core reproduces the measured BIOS-to-game handoff state
   without executing firmware: an ISO 9660 walk of the disc locates
   `HYPER.EXE`, loads it flat to `0xa00901fc`, and enters `0xa0091000` with
   the stack pointer `0x20000000` and the measured control-register state
@@ -69,12 +69,11 @@ resident services natively (`resident_services.rs`):
 - boot state: the measured handoff MMIO register file, write-only timer
   gates, and the post-identification CD servo state.
 
-Retail titles additionally depend on deeper firmware behavior that is not
-reproduced yet, and each stops with a structured diagnostic naming the
-missing piece: timing-sensitive loader state (Spider-Man), the deferred
-asset pump and an unmodeled SD-controller probe (X-Men, Marvel Heroes),
-overlay code loading (IWL) and a parity-format instruction decode (Ben 10).
-The dumped firmware remains the recommended way to play.
+HLE dispatches the modeled entry points and returns a structured diagnostic
+with the target address for unimplemented entries. Reset clears the native
+service state. HLE save states include open file handles and offsets,
+deferred interrupts, active interrupt frames, and a pending delay.
+Game compatibility still depends on which firmware services each game uses.
 
 Setting `HYPERSCANEMU_TRACE_BIOS_FETCH=1` prints the handoff snapshot
 (registers, control registers, MMIO state, DRAM occupancy) and an end-of-run

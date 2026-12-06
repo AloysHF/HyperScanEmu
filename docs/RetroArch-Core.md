@@ -64,9 +64,10 @@ The folder and file names are case-sensitive. The core reads only this fixed
 location; it does not search the content directory or other candidate paths.
 The `.info` file declares the same paths.
 
-The firmware is optional: when both files are missing, the core boots content
-through its HLE path instead. Retail games additionally call firmware-resident
-services in DRAM, so the dumped firmware remains the recommended way to play.
+When both files are absent or the frontend has no system directory, the core
+boots through HLE. A partial, unreadable, or invalid firmware set reports a
+load error. HLE stops with a diagnostic when a game calls an unimplemented
+firmware service.
 
 See [Game File Formats](Game-File-Formats.md) for sizes and roles.
 
@@ -92,6 +93,7 @@ cargo run -p hyperscanemu -- <media.bin|media.cue|media.zip> --inspect
 - Optional firmware discovery from the frontend system directory (HLE boot
   when the firmware files are absent)
 - Save states with a versioned `HSEM` header (format version 1)
+  that include HLE service state when booted without firmware
 
 ## Current limitations
 

@@ -15,7 +15,11 @@
 //! - BIOS data fields games read are maintained in guest DRAM so plain
 //!   loads observe them.
 
-use crate::{iso9660, Bus, DiscImage, EmulatorError, Score7};
+use crate::{
+    iso9660,
+    state::{StateReader, StateWriter},
+    Bus, DiscImage, EmulatorError, Score7,
+};
 
 /// Context pointer every service trampoline installs in `r28`.
 pub const FIRMWARE_CONTEXT: u32 = 0xa004_5140;
@@ -71,6 +75,9 @@ const SPRITE_RAM_WORDS: u32 = 0x400;
 
 /// Interrupt source numbers from `devices.rs`.
 const TIMER_SOURCE: u8 = 56;
+const FILE_SLOTS: usize = 32;
+const IRQ_FRAME_SLOTS: usize = 64;
+const STATE_VERSION: u32 = 1;
 
 /// Service entry points (physical DRAM addresses), measured from retail
 /// titles and the resident firmware image.
@@ -85,7 +92,7 @@ pub mod entry {
     pub const FILE_CLOSE: u32 = 0x08c0;
     pub const FILE_INFO: u32 = 0x0908;
     pub const FILE_QUERY: u32 = 0x0914;
-    /// Frame-pacing busy wait; served immediately by the native path.
+    /// Frame-pacing wait on the firmware delay counter.
     pub const DELAY: u32 = 0x080c;
     /// Filesystem status query returning BIOS data-area pointers.
     pub const FS_STATUS: u32 = 0x08fc;
@@ -105,11 +112,6 @@ pub mod entry {
     /// Memory-control unlock sequence plus a status query.
     pub const MEM_CONTROL: u32 = 0x08e4;
     pub const FRAME_TICK: u32 = 0xc500;
-    /// Generic service entries: the full firmware trampoline surface
-    /// (0x800-0xb30); the measured bodies are decoded per entry as titles
-    /// exercise them.
-    pub const GENERIC_SERVICE_START: u32 = 0x0800;
-    pub const GENERIC_SERVICE_END: u32 = 0x0b30;
 }
 
 /// Why a resident-service dispatch could not be completed.
@@ -130,7 +132,7 @@ struct BlockedDelay {
     return_addr: u32,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 struct OpenFile {
     lba: u32,
     size: u32,
@@ -146,6 +148,8 @@ struct IrqFrame {
 }
 
 impl IrqFrame {
+    const STATE_SIZE: usize = (32 + 32 + 1) * 4;
+
     fn capture(cpu: &Score7) -> Self {
         let mut registers = [0; 32];
         let mut control = [0; 32];
@@ -171,15 +175,33 @@ impl IrqFrame {
         }
         cpu.set_pc(self.pc);
     }
+
+    fn save_state(&self, writer: &mut StateWriter) {
+        for &value in self.registers.iter().chain(&self.control) {
+            writer.u32(value);
+        }
+        writer.u32(self.pc);
+    }
+
+    fn read_state(reader: &mut StateReader<'_>) -> Result<Self, EmulatorError> {
+        let mut registers = [0; 32];
+        let mut control = [0; 32];
+        for slot in registers.iter_mut().chain(&mut control) {
+            *slot = reader.u32()?;
+        }
+        Ok(Self {
+            registers,
+            control,
+            pc: reader.u32()?,
+        })
+    }
 }
 
 /// Native state for the firmware-resident services.
 #[derive(Debug, Default)]
 pub struct ResidentServices {
-    irq_handlers: Vec<(u8, u32)>,
-    files: Vec<Option<OpenFile>>,
+    files: [Option<OpenFile>; FILE_SLOTS],
     irq_frames: Vec<IrqFrame>,
-    unhandled_logged: Vec<u32>,
     delivery_counts: std::collections::HashMap<u32, u64>,
     /// Interrupt sources observed while delivery was deferred (handler
     /// running or multiple sources in one batch).
@@ -189,6 +211,13 @@ pub struct ResidentServices {
 }
 
 impl ResidentServices {
+    pub(crate) const STATE_SIZE: usize = 4
+        + 8
+        + (1 + 4 + 4)
+        + FILE_SLOTS * (1 + 4 + 4 + 4)
+        + 4
+        + IRQ_FRAME_SLOTS * IrqFrame::STATE_SIZE;
+
     pub fn new() -> Self {
         Self {
             log: std::env::var_os(crate::SERVICE_TRACE_ENV_VAR).is_some(),
@@ -196,54 +225,122 @@ impl ResidentServices {
         }
     }
 
+    pub(crate) fn save_state(&self, writer: &mut StateWriter) {
+        writer.u32(STATE_VERSION);
+        writer.u64(self.carry);
+        writer.bool(self.blocked.is_some());
+        writer.u32(self.blocked.map_or(0, |delay| delay.saved));
+        writer.u32(self.blocked.map_or(0, |delay| delay.return_addr));
+        for file in &self.files {
+            writer.bool(file.is_some());
+            writer.u32(file.map_or(0, |file| file.lba));
+            writer.u32(file.map_or(0, |file| file.size));
+            writer.u32(file.map_or(0, |file| file.pos));
+        }
+        writer.u32(self.irq_frames.len() as u32);
+        for frame in &self.irq_frames {
+            frame.save_state(writer);
+        }
+        writer.byte_slot(
+            &[],
+            (IRQ_FRAME_SLOTS - self.irq_frames.len()) * IrqFrame::STATE_SIZE,
+        );
+    }
+
+    pub(crate) fn read_state(reader: &mut StateReader<'_>) -> Result<Self, EmulatorError> {
+        if reader.u32()? != STATE_VERSION {
+            return Err(EmulatorError::InvalidSaveState(
+                "the HLE service state version is unsupported",
+            ));
+        }
+        let carry = reader.u64()?;
+        let delayed = reader.bool()?;
+        let saved = reader.u32()?;
+        let return_addr = reader.u32()?;
+        let blocked = delayed.then_some(BlockedDelay { saved, return_addr });
+
+        let mut files = [None; FILE_SLOTS];
+        for slot in &mut files {
+            let open = reader.bool()?;
+            let lba = reader.u32()?;
+            let size = reader.u32()?;
+            let pos = reader.u32()?;
+            if open {
+                if pos > size
+                    || lba
+                        .checked_add(size.div_ceil(crate::USER_DATA_SIZE as u32))
+                        .is_none()
+                {
+                    return Err(EmulatorError::InvalidSaveState(
+                        "invalid HLE file extent or offset",
+                    ));
+                }
+                *slot = Some(OpenFile { lba, size, pos });
+            }
+        }
+
+        let depth = reader.u32()? as usize;
+        if depth > IRQ_FRAME_SLOTS {
+            return Err(EmulatorError::InvalidSaveState(
+                "too many HLE interrupt frames",
+            ));
+        }
+        let irq_frames = (0..depth)
+            .map(|_| IrqFrame::read_state(reader))
+            .collect::<Result<_, _>>()?;
+        reader.byte_slot((IRQ_FRAME_SLOTS - depth) * IrqFrame::STATE_SIZE)?;
+        Ok(Self {
+            carry,
+            blocked,
+            files,
+            irq_frames,
+            ..Self::new()
+        })
+    }
+
     /// Classify a physical fetch address inside the resident region.
     pub fn classify(pc: u32) -> Option<ResidentFetch> {
-        if pc == IRQ_RETURN_MAGIC || pc == VBLANK_CONTINUATION_MAGIC || pc == BLOCKED_MAGIC {
+        if pc == IRQ_RETURN_MAGIC || pc == VBLANK_CONTINUATION_MAGIC {
             return Some(ResidentFetch::IrqReturn);
         }
-        // Odd-alias entries: titles call some services two bytes into the
-        // trampoline; the fetch still reads the aligned entry's word, so
-        // route it to the aligned service.
-        if pc & 3 != 0 {
-            if let Some(ResidentFetch::Service(entry)) = Self::classify(pc & !3) {
-                return Some(ResidentFetch::Service(entry));
-            }
+        if Self::implemented_entry(pc) {
+            return Some(ResidentFetch::Service(pc));
         }
-        if (RESIDENT_START..GAME_IMAGE_START).contains(&pc) {
-            if matches!(
-                pc,
-                entry::OS_VERSION
-                    | entry::MODE_SET
-                    | entry::VBLANK_REGISTER
-                    | entry::HANDLER_REGISTER
-                    | entry::TICKS_GET
-                    | entry::TICKS_GET2
-                    | entry::FILE_OPEN
-                    | entry::FILE_READ
-                    | entry::FILE_CLOSE
-                    | entry::FILE_INFO
-                    | entry::FILE_QUERY
-                    | entry::DELAY
-                    | entry::FS_STATUS
-                    | entry::FS_CONFIGURE
-                    | entry::CRITICAL_ENTER
-                    | entry::CRITICAL_LEAVE
-                    | entry::MODE_QUERY
-                    | entry::USB_CONFIG
-                    | entry::DMA_SETUP
-                    | entry::MEM_CONTROL
-                    | entry::FRAME_TICK
-            ) || (entry::GENERIC_SERVICE_START..entry::GENERIC_SERVICE_END).contains(&pc)
-            {
-                return Some(ResidentFetch::Service(pc));
-            }
-            // IRQ vector slots are dispatched natively and never fetched.
-            if !((0x0280..0x0300).contains(&pc)) {
-                return Some(ResidentFetch::Unhandled(pc));
-            }
-            return Some(ResidentFetch::Unhandled(pc));
+        // Some titles enter a modeled trampoline at its second halfword.
+        let aligned = pc & !3;
+        if pc == aligned + 2 && Self::implemented_entry(aligned) {
+            return Some(ResidentFetch::Service(aligned));
         }
-        None
+        (RESIDENT_START..GAME_IMAGE_START)
+            .contains(&pc)
+            .then_some(ResidentFetch::Unhandled(pc))
+    }
+
+    fn implemented_entry(pc: u32) -> bool {
+        matches!(
+            pc,
+            entry::OS_VERSION
+                | entry::MODE_SET
+                | entry::VBLANK_REGISTER
+                | entry::HANDLER_REGISTER
+                | entry::TICKS_GET
+                | entry::TICKS_GET2
+                | entry::FILE_OPEN
+                | entry::FILE_READ
+                | entry::FILE_CLOSE
+                | entry::FILE_INFO
+                | entry::FILE_QUERY
+                | entry::DELAY
+                | entry::FS_STATUS
+                | entry::FS_CONFIGURE
+                | entry::CRITICAL_ENTER
+                | entry::CRITICAL_LEAVE
+                | entry::MODE_QUERY
+                | entry::USB_CONFIG
+                | entry::DMA_SETUP
+                | entry::MEM_CONTROL
+                | entry::FRAME_TICK
+        )
     }
 
     /// Run the native replacement for a service call.
@@ -276,14 +373,11 @@ impl ResidentServices {
             entry::VBLANK_REGISTER => {
                 let handler = cpu.register(4).unwrap_or(0);
                 bus.write_u32(bios_field::VBLANK_HANDLER, handler)?;
-                self.irq_handlers
-                    .push((crate::PPU_INTERRUPT_SOURCE, handler));
                 self.return_register(cpu, entry)
             }
             entry::HANDLER_REGISTER => {
                 let handler = cpu.register(4).unwrap_or(0);
                 bus.write_u32(bios_field::HANDLER_SLOT_2, handler)?;
-                self.irq_handlers.push((TIMER_SOURCE, handler));
                 self.return_register(cpu, entry)
             }
             entry::TICKS_GET | entry::TICKS_GET2 => {
@@ -416,27 +510,15 @@ impl ResidentServices {
                 cpu.set_register(4, 1)?;
                 self.return_register(cpu, entry)
             }
-            // Generic services: the measured bodies perform small field
-            // stores/loads; serving them with a zero return preserves the
-            // call flow while the per-entry semantics are decoded.
-            other
-                if (entry::GENERIC_SERVICE_START..entry::GENERIC_SERVICE_END).contains(&other) =>
-            {
-                cpu.set_register(4, 0)?;
-                self.return_auto(cpu, bus, entry)
-            }
             entry::FRAME_TICK => {
                 let ticks = bus.read_u32(bios_field::FRAME_TICKS)?;
                 bus.write_u32(bios_field::FRAME_TICKS, ticks.wrapping_add(1))?;
                 bus.write_u32(PPU_FRAME_SERVICE_REG, 1)?;
                 self.return_via_stack(cpu, bus, entry)
             }
-            other => {
-                self.log_unhandled(other);
-                Err(EmulatorError::Resident(
-                    ResidentError::UnhandledResidentEntry { pc: other },
-                ))
-            }
+            other => Err(EmulatorError::Resident(
+                ResidentError::UnhandledResidentEntry { pc: other },
+            )),
         }
     }
 
@@ -445,20 +527,18 @@ impl ResidentServices {
         self.irq_frames.iter().map(|frame| frame.pc).collect()
     }
 
-    /// Whether any delivery frame is in flight.
-    pub fn irq_frames(&self) -> bool {
-        !self.irq_frames.is_empty()
-    }
-
     /// Whether a blocking service call is parked.
-    pub fn blocked_delay(&self) -> bool {
-        self.blocked.is_some()
+    pub fn is_parked(&self, pc: u32) -> bool {
+        self.blocked.is_some() && pc & crate::ADDRESS_MASK == BLOCKED_MAGIC
     }
 
     /// Wake check for a parked blocking delay: completed once ten delay
     /// ticks have passed since entry. Restores the return address and the
     /// measured return value.
     pub fn poll_blocked(&mut self, cpu: &mut Score7, bus: &mut Bus) -> bool {
+        if !self.is_parked(cpu.pc()) {
+            return false;
+        }
         let Some(blocked) = self.blocked else {
             return false;
         };
@@ -507,8 +587,10 @@ impl ResidentServices {
     /// when the program-status word enables them, and the dispatcher keeps
     /// them disabled while a handler runs.
     pub fn delivery_allowed(&self, cpu: &Score7) -> bool {
-        cpu.control_register(crate::cpu::CR_PSR)
-            .is_some_and(|psr| psr & 1 != 0)
+        self.irq_frames.len() < IRQ_FRAME_SLOTS
+            && cpu
+                .control_register(crate::cpu::CR_PSR)
+                .is_some_and(|psr| psr & 1 != 0)
     }
 
     /// Deliver a device interrupt natively: call the registered handler with
@@ -538,15 +620,12 @@ impl ResidentServices {
             let delay_ticks = bus.read_u32(DELAY_TICKS).unwrap_or(0);
             let _ = bus.write_u32(DELAY_TICKS, delay_ticks.wrapping_add(1));
         }
-        let Some(&handler) = self
-            .irq_handlers
-            .iter()
-            .rev()
-            .find(|(registered, _)| *registered == source)
-            .map(|(_, handler)| handler)
-        else {
-            return false;
+        let handler_slot = match source {
+            crate::PPU_INTERRUPT_SOURCE => bios_field::VBLANK_HANDLER,
+            TIMER_SOURCE => bios_field::HANDLER_SLOT_2,
+            _ => return false,
         };
+        let handler = bus.read_u32(handler_slot).unwrap_or(0);
         if handler < GAME_IMAGE_START {
             return false;
         }
@@ -605,7 +684,11 @@ impl ResidentServices {
     /// Restore the interrupted state when a native handler returns. The
     /// VBlank continuation first performs the firmware's post-handler
     /// bookkeeping: the frame-tick increment and the PPU acknowledge.
-    pub fn return_from_irq(&mut self, cpu: &mut Score7, bus: &mut Bus) {
+    pub fn return_from_irq(
+        &mut self,
+        cpu: &mut Score7,
+        bus: &mut Bus,
+    ) -> Result<(), EmulatorError> {
         if self.log {
             eprintln!(
                 "[irq-return] magic={:04x} depth={}",
@@ -613,7 +696,11 @@ impl ResidentServices {
                 self.irq_frames.len()
             );
         }
-        let vblank_continuation = cpu.pc() & crate::ADDRESS_MASK == VBLANK_CONTINUATION_MAGIC;
+        let pc = cpu.pc() & crate::ADDRESS_MASK;
+        let frame = self.irq_frames.pop().ok_or(EmulatorError::Resident(
+            ResidentError::UnhandledResidentEntry { pc },
+        ))?;
+        let vblank_continuation = pc == VBLANK_CONTINUATION_MAGIC;
         if vblank_continuation {
             let ticks = bus.read_u32(bios_field::FRAME_TICKS).unwrap_or(0);
             let _ = bus.write_u32(bios_field::FRAME_TICKS, ticks.wrapping_add(1));
@@ -633,16 +720,8 @@ impl ResidentServices {
             }
             let _ = bus.write_u32(SPRITE_CONFIG, SPRITE_CONFIG_VALUE);
         }
-        if let Some(frame) = self.irq_frames.pop() {
-            frame.restore(cpu);
-        }
-    }
-
-    fn log_unhandled(&mut self, pc: u32) {
-        if self.log && !self.unhandled_logged.contains(&pc) {
-            self.unhandled_logged.push(pc);
-            eprintln!("[svc-unhandled] pc={pc:04x}");
-        }
+        frame.restore(cpu);
+        Ok(())
     }
 
     /// Return from a register-convention service: `r3` holds the address.
@@ -735,8 +814,11 @@ impl ResidentServices {
         };
         match opened {
             Some(file) => {
-                let handle = (self.files.len() + 1) as u32;
-                self.files.push(Some(file));
+                let Some(index) = self.files.iter().position(Option::is_none) else {
+                    return u32::MAX;
+                };
+                let handle = (index + 1) as u32;
+                self.files[index] = Some(file);
                 if self.log {
                     eprintln!("[svc-file] open \"{path}\" -> {handle:04x}");
                 }

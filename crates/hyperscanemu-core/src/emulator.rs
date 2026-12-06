@@ -1,4 +1,5 @@
 use crate::{
+    resident_services::{ResidentError, ResidentFetch, ResidentServices},
     Bus, CardImage, DiscImage, EmulatorError, Firmware, InputState, Score7, StepOutcome,
     CYCLES_PER_INSTRUCTION_ESTIMATE,
 };
@@ -35,7 +36,8 @@ pub struct Emulator {
     bus: Bus,
     disc: Option<DiscImage>,
     boot_mode: BootMode,
-    resident: crate::resident_services::ResidentServices,
+    resident: ResidentServices,
+    profile_pcs: bool,
     pc_profile: std::collections::HashMap<u32, u64>,
     state_dump_pc: std::sync::OnceLock<Option<u32>>,
     state_dumped: bool,
@@ -67,7 +69,8 @@ impl Emulator {
             bus,
             disc: None,
             boot_mode,
-            resident: crate::resident_services::ResidentServices::new(),
+            resident: ResidentServices::new(),
+            profile_pcs: std::env::var_os("HYPERSCANEMU_PC_PROFILE").is_some(),
             pc_profile: std::collections::HashMap::new(),
             state_dump_pc: std::sync::OnceLock::new(),
             state_dumped: false,
@@ -100,6 +103,7 @@ impl Emulator {
     pub fn reset(&mut self) -> Result<(), EmulatorError> {
         self.cpu.reset();
         self.bus.reset();
+        self.resident = ResidentServices::new();
         self.bus.set_disc(self.disc.as_ref());
         self.framebuffer
             .resize(INITIAL_DISPLAY_WIDTH * INITIAL_DISPLAY_HEIGHT, 0);
@@ -206,6 +210,30 @@ impl Emulator {
     }
 
     pub fn step(&mut self) -> Result<StepOutcome, EmulatorError> {
+        self.trace_step();
+        self.bus
+            .set_execution_context(self.cpu.pc(), self.cpu.register(3).unwrap_or(0));
+        let hle = self.boot_mode == BootMode::Hle;
+        if hle && !self.resident.is_parked(self.cpu.pc()) {
+            self.dispatch_resident_fetch()?;
+        }
+        let outcome = if hle && self.resident.is_parked(self.cpu.pc()) {
+            // Time passes while the service sleeps.
+            StepOutcome::Advanced { width: 4 }
+        } else {
+            self.cpu.step(&mut self.bus)?
+        };
+        if !matches!(outcome, StepOutcome::Exception { width: 0, .. }) {
+            self.bus.tick(CYCLES_PER_INSTRUCTION_ESTIMATE)?;
+        }
+        if let Some(disc) = &self.disc {
+            self.bus.service_cd(disc)?;
+        }
+        self.deliver_interrupts()?;
+        Ok(outcome)
+    }
+
+    fn trace_step(&mut self) {
         if self
             .stack_probe
             .get_or_init(|| std::env::var_os("HYPERSCANEMU_STACK_PROBE").is_some())
@@ -255,62 +283,31 @@ impl Emulator {
                 }
             }
         }
-        if std::env::var_os("HYPERSCANEMU_PC_PROFILE").is_some() {
+        if self.profile_pcs {
             let count = self.pc_profile.entry(self.cpu.pc() & !1).or_insert(0);
             *count += 1;
         }
-        self.bus
-            .set_execution_context(self.cpu.pc(), self.cpu.register(3).unwrap_or(0));
-        // A blocking service call parks the CPU; delivery frames (if a
-        // handler was interrupted) still execute until they return.
-        let parked = self.boot_mode == BootMode::Hle
-            && self.resident.blocked_delay()
-            && !self.resident.irq_frames();
-        if !parked && self.boot_mode == BootMode::Hle {
-            use crate::resident_services::{ResidentFetch, ResidentServices};
-            match ResidentServices::classify(self.cpu.pc() & crate::ADDRESS_MASK) {
-                Some(ResidentFetch::IrqReturn) => {
-                    self.resident.return_from_irq(&mut self.cpu, &mut self.bus);
-                }
-                Some(ResidentFetch::Service(entry)) => {
-                    self.resident.handle_service(
-                        &mut self.cpu,
-                        &mut self.bus,
-                        self.disc.as_ref(),
-                        entry,
-                    )?;
-                }
-                Some(ResidentFetch::Unhandled(pc)) => {
-                    let cause = self.cpu.control_register(crate::cpu::CR_ECR).unwrap_or(0);
-                    let registers = (0..32)
-                        .filter_map(|index| {
-                            let value = self.cpu.register(index)?;
-                            Some(format!("r{index}={value:08x}"))
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    eprintln!("[svc-unhandled] pc={pc:04x} ecr={cause:08x} {}", registers);
-                    return Err(EmulatorError::Resident(
-                        crate::resident_services::ResidentError::UnhandledResidentEntry { pc },
-                    ));
-                }
-                None => {}
+    }
+
+    fn dispatch_resident_fetch(&mut self) -> Result<(), EmulatorError> {
+        match ResidentServices::classify(self.cpu.pc() & crate::ADDRESS_MASK) {
+            Some(ResidentFetch::IrqReturn) => {
+                self.resident.return_from_irq(&mut self.cpu, &mut self.bus)
             }
+            Some(ResidentFetch::Service(entry)) => self.resident.handle_service(
+                &mut self.cpu,
+                &mut self.bus,
+                self.disc.as_ref(),
+                entry,
+            ),
+            Some(ResidentFetch::Unhandled(pc)) => Err(EmulatorError::Resident(
+                ResidentError::UnhandledResidentEntry { pc },
+            )),
+            None => Ok(()),
         }
-        let outcome = if parked {
-            // Time passes while the service sleeps.
-            self.bus.tick(CYCLES_PER_INSTRUCTION_ESTIMATE)?;
-            StepOutcome::Advanced { width: 4 }
-        } else {
-            let outcome = self.cpu.step(&mut self.bus)?;
-            if !matches!(outcome, StepOutcome::Exception { width: 0, .. }) {
-                self.bus.tick(CYCLES_PER_INSTRUCTION_ESTIMATE)?;
-            }
-            outcome
-        };
-        if let Some(disc) = &self.disc {
-            self.bus.service_cd(disc)?;
-        }
+    }
+
+    fn deliver_interrupts(&mut self) -> Result<(), EmulatorError> {
         let mut pending = self.bus.take_pending_interrupts();
         if self.boot_mode == BootMode::Hle {
             pending |= self.resident.carry();
@@ -328,10 +325,8 @@ impl Emulator {
                 pending &= !(1_u64 << source);
             }
             self.resident.set_carry(pending);
-            // The tail advanced the delay counter; wake the parked call.
-            if parked {
-                self.resident.poll_blocked(&mut self.cpu, &mut self.bus);
-            }
+            // Allow the interrupted delay to wake once the IRQ callback returns.
+            self.resident.poll_blocked(&mut self.cpu, &mut self.bus);
         } else {
             for source in 1..64 {
                 if pending & (1_u64 << source) != 0 {
@@ -339,7 +334,7 @@ impl Emulator {
                 }
             }
         }
-        Ok(outcome)
+        Ok(())
     }
 
     pub fn run_instructions(&mut self, budget: u64) -> Result<ExecutionReport, EmulatorError> {
@@ -394,14 +389,20 @@ impl Emulator {
     }
 
     pub fn firmware_fingerprint(&self) -> u64 {
-        self.bus.firmware_fingerprint()
+        match self.boot_mode {
+            BootMode::Firmware => self.bus.firmware_fingerprint(),
+            BootMode::Hle => crate::bus::HLE_FIRMWARE_FINGERPRINT,
+        }
     }
 
     /// Size of the payload written by [`Emulator::serialize`], in bytes. The
     /// layout is fixed, so the value is stable while the content is loaded and
     /// can be reported to the frontend once (libretro reads it before saving).
     pub fn state_size(&self) -> usize {
-        Self::STATE_SIZE
+        match self.boot_mode {
+            BootMode::Firmware => Self::STATE_SIZE,
+            BootMode::Hle => Self::STATE_SIZE + ResidentServices::STATE_SIZE,
+        }
     }
 
     pub const STATE_SIZE: usize = 8
@@ -418,9 +419,9 @@ impl Emulator {
     /// output). Transient output buffers such as the audio queue are rebuilt by
     /// the next frame and are therefore not stored.
     pub fn serialize(&self) -> Vec<u8> {
-        let mut writer = crate::state::StateWriter::with_capacity(Self::STATE_SIZE);
+        let mut writer = crate::state::StateWriter::with_capacity(self.state_size());
         writer.u64(self.disc.as_ref().map_or(0, crate::DiscImage::fingerprint));
-        writer.u64(self.bus.firmware_fingerprint());
+        writer.u64(self.firmware_fingerprint());
         writer.u32(self.display_width as u32);
         writer.u32(self.display_height as u32);
         writer.u64(self.frame_index);
@@ -428,6 +429,9 @@ impl Emulator {
         self.input.save_state(&mut writer);
         self.cpu.save_state(&mut writer);
         self.bus.save_state(&mut writer);
+        if self.boot_mode == BootMode::Hle {
+            self.resident.save_state(&mut writer);
+        }
         writer.into_bytes()
     }
 
@@ -438,7 +442,7 @@ impl Emulator {
         let mut reader = crate::state::StateReader::new(bytes);
         let disc = reader.u64()?;
         let firmware = reader.u64()?;
-        if firmware != self.bus.firmware_fingerprint() {
+        if firmware != self.firmware_fingerprint() {
             return Err(EmulatorError::InvalidSaveState(
                 "the state was written with different firmware",
             ));
@@ -469,6 +473,9 @@ impl Emulator {
         cpu.load_state(&mut reader)?;
         let mut bus = self.bus.clone();
         bus.load_state(&mut reader)?;
+        if self.boot_mode == BootMode::Hle {
+            self.resident = ResidentServices::read_state(&mut reader)?;
+        }
 
         self.cpu = cpu;
         self.bus = bus;
@@ -486,7 +493,16 @@ impl Emulator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BIOS_ROM_SIZE, INTERNAL_ROM_SIZE};
+    use crate::{
+        hle_boot::GAME_ENTRY,
+        iso9660::test_fixtures::synthetic_disc,
+        resident_services::{entry, BLOCKED_MAGIC, DELAY_TICKS, IRQ_RETURN_MAGIC},
+        BIOS_ROM_SIZE, INTERNAL_ROM_SIZE, TIMER_INTERRUPT_SOURCE,
+    };
+
+    const ASSET_PATH: u32 = 0x0020_0000;
+    const ASSET_BUFFER: u32 = 0x0020_0100;
+    const TIMER_HANDLER: u32 = GAME_ENTRY + 0x100;
 
     fn test_firmware() -> Firmware {
         let mut internal = vec![0; INTERNAL_ROM_SIZE];
@@ -498,6 +514,129 @@ mod tests {
 
     fn pack32(instruction: u32) -> u32 {
         0x8000_8000 | (instruction & 0x7fff) | ((instruction & 0x3fff_8000) << 1)
+    }
+
+    fn test_hle() -> Emulator {
+        let mut emulator = Emulator::new_hle();
+        emulator.attach_disc(synthetic_disc(&[
+            ("HYPER.EXE;1", &[0; 16]),
+            ("ASSET.BIN;1", b"AB"),
+        ]));
+        emulator.boot_hle().unwrap();
+        emulator
+    }
+
+    fn call_service(emulator: &mut Emulator, entry: u32, arguments: [u32; 3]) -> u32 {
+        emulator.cpu.set_register(3, GAME_ENTRY).unwrap();
+        for (index, value) in arguments.into_iter().enumerate() {
+            emulator.cpu.set_register(4 + index, value).unwrap();
+        }
+        emulator.cpu.set_pc(entry);
+        emulator.step().unwrap();
+        emulator.cpu.register(4).unwrap()
+    }
+
+    fn open_asset(emulator: &mut Emulator) -> u32 {
+        emulator.bus.load_dram(ASSET_PATH, b"ASSET.BIN\0").unwrap();
+        call_service(emulator, entry::FILE_OPEN, [ASSET_PATH, 0, 0])
+    }
+
+    #[test]
+    fn hle_reset_clears_resident_state() {
+        let mut emulator = test_hle();
+        assert_eq!(open_asset(&mut emulator), 1);
+        call_service(&mut emulator, entry::DELAY, [0, 0, 0]);
+        assert_eq!(emulator.cpu.pc(), BLOCKED_MAGIC);
+
+        emulator.reset().unwrap();
+
+        assert_eq!(emulator.cpu.pc(), GAME_ENTRY);
+        assert_eq!(open_asset(&mut emulator), 1);
+    }
+
+    #[test]
+    fn hle_save_state_restores_open_file_and_offset() {
+        let mut emulator = test_hle();
+        let handle = open_asset(&mut emulator);
+        assert_eq!(handle, 1);
+        let saved = emulator.serialize();
+        assert_eq!(saved.len(), emulator.state_size());
+        assert_eq!(
+            call_service(&mut emulator, entry::FILE_READ, [handle, ASSET_BUFFER, 1]),
+            1
+        );
+        assert_eq!(emulator.bus.read_u8(ASSET_BUFFER).unwrap(), b'A');
+
+        emulator.deserialize(&saved).unwrap();
+        assert_eq!(
+            call_service(&mut emulator, entry::FILE_READ, [handle, ASSET_BUFFER, 1]),
+            1
+        );
+        assert_eq!(emulator.bus.read_u8(ASSET_BUFFER).unwrap(), b'A');
+        call_service(&mut emulator, entry::FILE_CLOSE, [handle, 0, 0]);
+
+        let mut fresh = test_hle();
+        fresh.deserialize(&saved).unwrap();
+        assert_eq!(
+            call_service(&mut fresh, entry::FILE_READ, [handle, ASSET_BUFFER, 1]),
+            1
+        );
+        assert_eq!(fresh.bus.read_u8(ASSET_BUFFER).unwrap(), b'A');
+    }
+
+    #[test]
+    fn hle_delay_wakes_only_after_the_timer_callback_returns() {
+        let mut emulator = test_hle();
+        call_service(
+            &mut emulator,
+            entry::HANDLER_REGISTER,
+            [TIMER_HANDLER, 0, 0],
+        );
+        let ldi_r7_1 = (1 << 25) | (7 << 20) | (6 << 17) | (1 << 1);
+        emulator
+            .bus
+            .write_u32(TIMER_HANDLER, pack32(ldi_r7_1))
+            .unwrap();
+        emulator
+            .cpu
+            .set_control_register(crate::cpu::CR_PSR, 0)
+            .unwrap();
+        call_service(&mut emulator, entry::DELAY, [0, 0, 0]);
+        let ticks = emulator.bus.read_u32(DELAY_TICKS).unwrap();
+        emulator.bus.write_u32(DELAY_TICKS, ticks + 9).unwrap();
+        emulator
+            .cpu
+            .set_control_register(crate::cpu::CR_PSR, 1)
+            .unwrap();
+        emulator.resident.set_carry(1_u64 << TIMER_INTERRUPT_SOURCE);
+
+        emulator.step().unwrap();
+
+        assert_eq!(emulator.cpu.pc(), TIMER_HANDLER);
+        assert_eq!(emulator.irq_frame_pcs(), [BLOCKED_MAGIC]);
+        let state = emulator.serialize();
+        let mut restored = test_hle();
+        restored.deserialize(&state).unwrap();
+        restored.step().unwrap();
+        assert_eq!(restored.cpu.register(7), Some(1));
+        restored.cpu.set_pc(IRQ_RETURN_MAGIC);
+        restored.step().unwrap();
+        assert_eq!(restored.cpu.pc(), GAME_ENTRY);
+        assert!(restored.irq_frame_pcs().is_empty());
+        assert_eq!(restored.cpu.control_register(crate::cpu::CR_PSR), Some(1));
+    }
+
+    #[test]
+    fn hle_unimplemented_trampoline_stops_with_its_address() {
+        let mut emulator = test_hle();
+        emulator.cpu.set_register(3, GAME_ENTRY).unwrap();
+        emulator.cpu.set_pc(0x0800);
+        assert_eq!(
+            emulator.step(),
+            Err(EmulatorError::Resident(
+                ResidentError::UnhandledResidentEntry { pc: 0x0800 }
+            ))
+        );
     }
 
     #[test]
