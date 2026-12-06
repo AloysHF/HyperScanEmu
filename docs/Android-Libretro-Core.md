@@ -70,8 +70,8 @@ Rules the core follows for any Android host:
 - Load failures are reported with `RETRO_ENVIRONMENT_SET_MESSAGE` and the log,
   never as a silent `false`.
 - Panics are caught at the C ABI boundary, so a bad frame cannot kill the host.
-- Save states carry an `HSEM` magic header plus a format version; states from
-  another version are rejected instead of being misread.
+- Save states use the version 2 `HSEM` format. Version 1 LLE states remain
+  readable with matching content and firmware.
 - Cores are linked with 16 KB page alignment for Android 15 devices.
 - The core writes no save files of its own (there is no battery-backed storage
   in this system); all state lives in save states.

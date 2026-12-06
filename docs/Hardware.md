@@ -34,7 +34,7 @@ address.
 Implemented today:
 
 - PPU register/RAM windows at `0x0801_0000`, including separate character and sprite palettes, with cycle-driven VBlank status and IRQ source 53;
-- SPU register and internal SRAM windows, while DAC FIFO behavior remains the first synthesized audio path;
+- SPU register and internal SRAM windows, including 24 PCM and ADPCM voices;
 - DAC FIFO control at `0x0805_1034` through `0x0805_1474`, plus clock and buffer registers;
 - TVE mode/fade control, triple framebuffer addresses, buffer selection and MIU ready status;
 - interrupt pending, software interrupt, priority and mask registers at `0x080a_0000` through `0x080a_0024`;

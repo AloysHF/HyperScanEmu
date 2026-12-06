@@ -184,9 +184,13 @@ impl Score7 {
         text
     }
 
+    pub(crate) fn interrupt_ready(&self) -> bool {
+        self.control[CR_PSR] & 1 != 0 && self.pending_interrupts != 0
+    }
+
     pub fn step(&mut self, bus: &mut Bus) -> Result<StepOutcome, EmulatorError> {
         self.previous_pc = self.pc;
-        if self.control[CR_PSR] & 1 != 0 && self.pending_interrupts != 0 {
+        if self.interrupt_ready() {
             let source = (63 - self.pending_interrupts.leading_zeros()) as u8;
             self.pending_interrupts &= !(1_u64 << source);
             self.enter_interrupt(source);

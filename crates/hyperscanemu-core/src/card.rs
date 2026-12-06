@@ -153,23 +153,21 @@ impl CardDevice {
     /// bytes through the same protocol path the pulse decoder uses and
     /// return the response payload bytes (without the framing, parity and
     /// CRC the pulse level adds). An absent card yields an empty response.
-    // Wired into the resident card services once their trampoline entries
-    // are measured (LLE run pending).
-    #[allow(dead_code)]
     pub(crate) fn direct_transact(&mut self, command: &[u8]) -> Vec<u8> {
         if self.image.is_none() {
             return Vec::new();
         }
         // Reuse the pulse-level command assembly: first byte carries 7 bits,
         // the rest 8 bits each.
+        let Some((&opcode, payload)) = command.split_first() else {
+            return Vec::new();
+        };
+        self.last_payload.clear();
         self.command.clear();
-        self.received_byte = command[0] & 0x7f;
-        self.command.push(self.received_byte);
+        self.command.push(opcode & 0x7f);
         self.received_byte = 0;
         self.bit_position = 0;
-        for byte in &command[1..] {
-            self.command.push(*byte);
-        }
+        self.command.extend_from_slice(payload);
         self.check_command();
         std::mem::take(&mut self.last_payload)
     }

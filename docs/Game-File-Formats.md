@@ -71,3 +71,6 @@ case-sensitive names. The standalone binary uses `--system-dir` (default
 `system`); the libretro core uses `RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY`, and
 on Emscripten treats `/` as the system directory. There are no alternative
 locations, filename aliases, or size-based discovery.
+
+Automatic boot selects HLE when both files are absent. Partial, unreadable,
+or invalid firmware sets are reported as load errors.

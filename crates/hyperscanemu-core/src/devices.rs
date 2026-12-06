@@ -415,13 +415,10 @@ impl Spg290Devices {
     }
 
     /// Re-register every device's next discrete event in the scheduler.
-    /// Called by the bus before advancing and after any event fired, so the
-    /// registry always reflects live device state.
+    /// Called after device configuration changes and after a scheduled event.
     pub fn rebuild_events(&mut self) {
         let now = self.scheduler.now();
         self.scheduler.clear_entries();
-        let mut registrations: Vec<(u64, SchedEvent)> = Vec::with_capacity(8);
-
         for (index, timer) in self.timers.iter().enumerate() {
             if !timer.gate_enabled
                 || timer.control & (1 << 31) == 0
@@ -437,21 +434,21 @@ impl Spg290Devices {
                 .saturating_sub(timer.phase)
                 .div_ceil(timer.clock_hz)
                 .max(1);
-            registrations.push((now + cycles, SchedEvent::Timer { index }));
+            self.scheduler
+                .schedule(now + cycles, SchedEvent::Timer { index });
         }
         if let Some(remaining) = self.i2c.remaining_cycles {
-            registrations.push((now + remaining.max(1), SchedEvent::I2cTransfer));
+            self.scheduler
+                .schedule(now + remaining.max(1), SchedEvent::I2cTransfer);
         }
         if let Some(remaining) = self.cd.seek_remaining() {
-            registrations.push((now + remaining.max(1), SchedEvent::CdSeek));
+            self.scheduler
+                .schedule(now + remaining.max(1), SchedEvent::CdSeek);
         }
         let (to_blank, to_end) = self.video.event_boundaries();
-        registrations.push((now + to_blank.max(1), SchedEvent::VblankStart));
-        registrations.push((now + to_end.max(1), SchedEvent::FrameEnd));
-
-        for (due, event) in registrations {
-            self.scheduler.schedule(due, event);
-        }
+        self.scheduler
+            .schedule(now + to_blank, SchedEvent::VblankStart);
+        self.scheduler.schedule(now + to_end, SchedEvent::FrameEnd);
     }
 
     pub(crate) fn scheduler_next_due(&self) -> Option<u64> {
@@ -952,6 +949,10 @@ impl Spg290Devices {
         + 4
         + CLOCK_REGISTER_COUNT * 4
         + 8;
+    pub(crate) const LEGACY_STATE_SIZE: usize = Self::STATE_SIZE
+        - (DacFifo::STATE_SIZE - DacFifo::LEGACY_STATE_SIZE)
+        - SpuVoices::STATE_SIZE
+        - (CdServo::STATE_SIZE - CdServo::LEGACY_STATE_SIZE);
 
     pub(crate) fn save_state(&self, writer: &mut crate::state::StateWriter) {
         self.audio.save_state(writer);
@@ -985,12 +986,17 @@ impl Spg290Devices {
     pub(crate) fn load_state(
         &mut self,
         reader: &mut crate::state::StateReader,
+        legacy: bool,
     ) -> Result<(), EmulatorError> {
         // The scheduler registry is transient: the next advance re-registers
         // everything from the restored device state.
         self.scheduler.reset();
-        self.audio.load_state(reader)?;
-        self.spu_voices.load_state(reader)?;
+        self.audio.load_state(reader, legacy)?;
+        if legacy {
+            self.spu_voices = SpuVoices::default();
+        } else {
+            self.spu_voices.load_state(reader)?;
+        }
         for (value, stored) in self
             .spu_registers
             .iter_mut()
@@ -998,7 +1004,7 @@ impl Spg290Devices {
         {
             *value = stored;
         }
-        self.cd.load_state(reader)?;
+        self.cd.load_state(reader, legacy)?;
         self.video.load_state(reader)?;
         self.i2c.load_state(reader)?;
         self.card.load_state(reader)?;

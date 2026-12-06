@@ -597,9 +597,8 @@ impl ResidentServices {
                 self.return_register(cpu, entry)
             }
             // Block write (a001ab88): r4 = source pointer in guest memory,
-            // r5 = card address, r6 = length. Each byte is retried up to 16
-            // times until the card acknowledges; the BIOS returns 1 when all
-            // bytes went through and 0 otherwise.
+            // r5 = card address, r6 = length. A direct card transaction
+            // provides its acknowledgment synchronously.
             entry::CARD_WRITE => {
                 let source = cpu.register(4).unwrap_or(0);
                 let address = cpu.register(5).unwrap_or(0) as u8;
@@ -608,7 +607,7 @@ impl ResidentServices {
                 command[0] = 0x53;
                 let mut complete = true;
                 for index in 0..count {
-                    let value = bus.read_u8(source.wrapping_add(index as u32)).unwrap_or(0);
+                    let value = bus.read_u8(source.wrapping_add(index as u32))?;
                     command[1] = address.wrapping_add(index as u8);
                     command[2] = value;
                     let response = bus.card_transact(&command);

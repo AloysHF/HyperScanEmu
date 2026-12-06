@@ -492,7 +492,7 @@ impl CdDmaRequest {
 impl CdServo {
     /// The diagnostic command trace is rebuilt while the disc runs, so it is
     /// not part of the state.
-    pub(crate) const STATE_SIZE: usize = 6 * 4
+    pub(crate) const LEGACY_STATE_SIZE: usize = 6 * 4
         + 4
         + 4 * 4
         + 1
@@ -507,9 +507,8 @@ impl CdServo {
         + 1
         + CdDmaRequest::STATE_SIZE
         + 4
-        + 2 * 4
-        + 1
-        + 8;
+        + 2 * 4;
+    pub(crate) const STATE_SIZE: usize = Self::LEGACY_STATE_SIZE + 1 + 8;
 
     pub(crate) fn save_state(&self, writer: &mut crate::state::StateWriter) {
         writer.u32(self.system_control);
@@ -560,6 +559,7 @@ impl CdServo {
     pub(crate) fn load_state(
         &mut self,
         reader: &mut crate::state::StateReader,
+        legacy: bool,
     ) -> Result<(), crate::EmulatorError> {
         self.system_control = reader.u32()?;
         self.address = reader.u32()?;
@@ -598,9 +598,13 @@ impl CdServo {
         self.noise = reader.u32()?;
         self.execution_pc = reader.u32()?;
         self.execution_link = reader.u32()?;
-        let seeking = reader.bool()?;
-        let seek_remaining = reader.u64()?;
-        self.seek_remaining = seeking.then_some(seek_remaining);
+        self.seek_remaining = if legacy {
+            None
+        } else {
+            let seeking = reader.bool()?;
+            let seek_remaining = reader.u64()?;
+            seeking.then_some(seek_remaining)
+        };
         Ok(())
     }
 }

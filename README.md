@@ -33,7 +33,7 @@ selected strategy is low-level emulation of the firmware-visible hardware.
 - **CD servo** — timed sector DMA, analog feedback, and single-track Q subchannel synthesis
 - **Display** — TVE direct frames plus PPU bitmap, character, and sprite layers (640×480 output)
 - **Input** — dual I²C controllers with buttons, analog axes, and checksums
-- **Audio** — 54 MHz DAC ring-buffer DMA (16-bit PCM); hardware synthesizer not yet implemented
+- **Audio** — 54 MHz DAC ring-buffer DMA and 24 SPU voices with PCM and ADPCM playback
 - **RFID cards** — 120-byte card protocol on GPIO with dirty tracking
 - **Standalone frontend** — resizable window, fullscreen, keyboard gamepads, PNG screenshots
 - **libretro core** — RetroArch integration with firmware from the system directory

@@ -88,12 +88,13 @@ cargo run -p hyperscanemu -- <media.bin|media.cue|media.zip> --inspect
 
 - Video output using dynamic-size XRGB8888 frames
 - Two joypads plus left analog sticks
-- DAC FIFO audio callbacks (hardware synthesizer remains silent)
+- Audio callbacks for the DAC FIFO and 24 SPU voices
 - Full-path BIN/CUE/ZIP media loading
 - Optional firmware discovery from the frontend system directory (HLE boot
   when the firmware files are absent)
-- Save states with a versioned `HSEM` header (format version 1)
-  that include HLE service state when booted without firmware
+- Save states with a versioned `HSEM` header (format version 2), including
+  HLE service state when booted without firmware. Version 1 LLE states
+  remain readable with matching content and firmware.
 
 ## Current limitations
 

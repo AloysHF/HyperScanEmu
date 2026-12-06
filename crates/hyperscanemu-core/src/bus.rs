@@ -40,6 +40,8 @@ pub struct Bus {
     /// Set by any device-register write until the emulator polls it; the
     /// idle-loop fast-forward refuses to skip write loops.
     mmio_write_activity: bool,
+    events_dirty: bool,
+    frame_sequence: u64,
     /// Last GPIO output value, for the card-line edge trace.
     gpio_output_prev: u32,
 }
@@ -66,6 +68,8 @@ impl Bus {
             handoff_dram: None,
             execution_pc: 0,
             mmio_write_activity: false,
+            events_dirty: true,
+            frame_sequence: 0,
             gpio_output_prev: 0,
         }
     }
@@ -76,6 +80,8 @@ impl Bus {
         self.boot_source = BootSource::ExternalRom;
         self.devices.reset();
         self.mmio_write_activity = false;
+        self.events_dirty = true;
+        self.frame_sequence = 0;
         self.gpio_output_prev = 0;
         self.bios_trace = BiosActivity::new();
     }
@@ -313,6 +319,7 @@ impl Bus {
 
     fn write_mmio_u32(&mut self, address: u32, value: u32) -> Result<(), EmulatorError> {
         self.mmio_write_activity = true;
+        self.events_dirty = true;
         if self.bios_trace.service_trace() && address == 0x0820_0024 {
             // Card reader line (GPIO bit 1): log transitions with the guest
             // PC so LLE runs correlate card transactions with firmware code.
@@ -356,7 +363,7 @@ impl Bus {
     /// same path.
     pub fn tick(&mut self, cpu_cycles: u64) -> Result<(), EmulatorError> {
         let mut remaining = cpu_cycles;
-        self.devices.rebuild_events();
+        self.refresh_events();
         while remaining > 0 {
             let now = self.devices.scheduler_now();
             let horizon = now + remaining;
@@ -370,6 +377,9 @@ impl Bus {
             let fired = self.devices.pop_due_events();
             remaining -= step;
             if !fired.is_empty() {
+                if fired.contains(&crate::sched::SchedEvent::FrameEnd) {
+                    self.frame_sequence = self.frame_sequence.wrapping_add(1);
+                }
                 // The owning device applied its callback inside the segment;
                 // re-register recurring and derived next events.
                 self.devices.rebuild_events();
@@ -425,10 +435,12 @@ impl Bus {
     /// Initialize the CD servo to the firmware's post-identification state.
     pub fn initialize_cd_servo(&mut self, state: crate::CdServoState) {
         self.devices.set_cd_servo_state(state);
+        self.events_dirty = true;
     }
 
     pub fn set_disc(&mut self, disc: Option<&DiscImage>) {
         self.devices.set_disc(disc.map(DiscImage::sector_count));
+        self.events_dirty = true;
     }
 
     pub fn cd_command_trace(&self) -> Vec<crate::CdCommandTrace> {
@@ -600,11 +612,22 @@ impl Bus {
     /// device state into the scheduler registry first. The idle-loop
     /// fast-forward advances by this through the normal tick path.
     pub fn cycles_until_next_event(&mut self) -> Option<u64> {
-        self.devices.rebuild_events();
+        self.refresh_events();
         let now = self.devices.scheduler_now();
         self.devices
             .scheduler_next_due()
             .map(|due| due.saturating_sub(now))
+    }
+
+    fn refresh_events(&mut self) {
+        if self.events_dirty {
+            self.devices.rebuild_events();
+            self.events_dirty = false;
+        }
+    }
+
+    pub(crate) fn frame_sequence(&self) -> u64 {
+        self.frame_sequence
     }
 
     pub fn cycles_until_frame_end(&self) -> u64 {
@@ -963,6 +986,8 @@ fn apply_frame_fade(output: &mut [u32], fade: u8) {
 impl Bus {
     pub(crate) const STATE_SIZE: usize =
         DRAM_SIZE + INTERNAL_SRAM_SIZE + 1 + Spg290Devices::STATE_SIZE;
+    pub(crate) const LEGACY_STATE_SIZE: usize =
+        DRAM_SIZE + INTERNAL_SRAM_SIZE + 1 + Spg290Devices::LEGACY_STATE_SIZE;
 
     /// Save the guest-visible memory and peripherals. The firmware is not part
     /// of the state; the caller validates its fingerprint before restoring.
@@ -979,6 +1004,7 @@ impl Bus {
     pub(crate) fn load_state(
         &mut self,
         reader: &mut crate::state::StateReader,
+        legacy: bool,
     ) -> Result<(), EmulatorError> {
         self.dram.copy_from_slice(reader.byte_slot(DRAM_SIZE)?);
         self.internal_sram
@@ -992,7 +1018,10 @@ impl Bus {
                 ))
             }
         };
-        self.devices.load_state(reader)?;
+        self.devices.load_state(reader, legacy)?;
+        self.events_dirty = true;
+        self.mmio_write_activity = false;
+        self.frame_sequence = 0;
         Ok(())
     }
 }

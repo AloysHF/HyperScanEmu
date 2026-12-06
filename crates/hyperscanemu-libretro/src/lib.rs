@@ -21,10 +21,10 @@ const RETRO_LOG_INFO: u32 = 1;
 const RETRO_LOG_WARN: u32 = 2;
 const RETRO_LOG_ERROR: u32 = 3;
 /// Save-state envelope: 4-byte magic followed by a little-endian format
-/// version. Bump the version whenever the core's state layout changes so stale
-/// states are rejected instead of restoring into the wrong fields.
+/// version. The previous LLE layout remains readable through its migration.
 const SAVE_STATE_MAGIC: [u8; 4] = *b"HSEM";
-const SAVE_STATE_FORMAT: u32 = 1;
+const LEGACY_SAVE_STATE_FORMAT: u32 = 1;
+const SAVE_STATE_FORMAT: u32 = 2;
 const SAVE_STATE_HEADER_LEN: usize = SAVE_STATE_MAGIC.len() + std::mem::size_of::<u32>();
 const RETRO_REGION_NTSC: u32 = 0;
 const RETRO_DEVICE_JOYPAD: u32 = 1;
@@ -437,9 +437,9 @@ fn write_save_state_header(buffer: &mut [u8]) {
         .copy_from_slice(&SAVE_STATE_FORMAT.to_le_bytes());
 }
 
-/// Validate the envelope and return the core payload. The caller logs the
+/// Validate the envelope and return its version with the core payload. The caller logs the
 /// reason so an incompatible state is rejected with a visible warning.
-fn read_save_state_payload(data: &[u8]) -> Result<&[u8], String> {
+fn read_save_state_payload(data: &[u8]) -> Result<(u32, &[u8]), String> {
     if data.len() < SAVE_STATE_HEADER_LEN {
         return Err("the buffer is shorter than the save-state header".to_owned());
     }
@@ -451,12 +451,12 @@ fn read_save_state_payload(data: &[u8]) -> Result<&[u8], String> {
             .try_into()
             .unwrap(),
     );
-    if version != SAVE_STATE_FORMAT {
+    if !matches!(version, LEGACY_SAVE_STATE_FORMAT | SAVE_STATE_FORMAT) {
         return Err(format!(
             "format version {version} is not supported (this core writes version {SAVE_STATE_FORMAT})"
         ));
     }
-    Ok(&data[SAVE_STATE_HEADER_LEN..])
+    Ok((version, &data[SAVE_STATE_HEADER_LEN..]))
 }
 
 #[no_mangle]
@@ -501,7 +501,7 @@ pub extern "C" fn retro_unserialize(data: *const c_void, size: usize) -> bool {
         }
         // SAFETY: the frontend guarantees `size` readable bytes at `data`.
         let buffer = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) };
-        let payload = match read_save_state_payload(buffer) {
+        let (version, payload) = match read_save_state_payload(buffer) {
             Ok(payload) => payload,
             Err(reason) => {
                 log_warn(&format!("HyperScanEmu: rejecting save state: {reason}"));
@@ -513,6 +513,19 @@ pub extern "C" fn retro_unserialize(data: *const c_void, size: usize) -> bool {
             log_warn("HyperScanEmu: rejecting save state: no content is loaded");
             return false;
         };
+        let expected_size = if version == LEGACY_SAVE_STATE_FORMAT {
+            if emulator.boot_mode() == BootMode::Hle {
+                log_warn("HyperScanEmu: rejecting save state: version 1 lacks HLE service state");
+                return false;
+            }
+            Emulator::LEGACY_LLE_STATE_SIZE
+        } else {
+            emulator.state_size()
+        };
+        if payload.len() != expected_size {
+            log_warn("HyperScanEmu: rejecting save state: payload size does not match the format");
+            return false;
+        }
         match emulator.deserialize(payload) {
             Ok(()) => {
                 log_info("HyperScanEmu: save state restored");
@@ -767,10 +780,15 @@ mod tests {
         write_save_state_header(&mut buffer);
         assert_eq!(
             read_save_state_payload(&buffer).unwrap(),
-            &[1_u8, 2, 3][..],
+            (SAVE_STATE_FORMAT, &[1_u8, 2, 3][..]),
             "a freshly written envelope must be accepted"
         );
 
+        buffer[SAVE_STATE_MAGIC.len()] = LEGACY_SAVE_STATE_FORMAT as u8;
+        assert_eq!(
+            read_save_state_payload(&buffer).unwrap(),
+            (LEGACY_SAVE_STATE_FORMAT, &[1_u8, 2, 3][..])
+        );
         buffer[SAVE_STATE_MAGIC.len()] = 0xFF;
         assert!(
             read_save_state_payload(&buffer).is_err(),

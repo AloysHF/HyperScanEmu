@@ -705,18 +705,10 @@ impl AudioDmaRequest {
 }
 
 impl DacFifo {
-    pub(crate) const STATE_SIZE: usize = 8 * 4
-        + 2 * 2
-        + 4
-        + 8
-        + 1
-        + AUDIO_DMA_QUEUE_SLOTS * AudioDmaRequest::STATE_SIZE
-        + FIFO_FRAME_BACKLOG * 4
-        + 2
-        + 1
-        + 4
-        + 4
-        + 8;
+    pub(crate) const LEGACY_STATE_SIZE: usize =
+        8 * 4 + 2 * 2 + 4 + 8 + 1 + AUDIO_DMA_QUEUE_SLOTS * AudioDmaRequest::STATE_SIZE;
+    pub(crate) const STATE_SIZE: usize =
+        Self::LEGACY_STATE_SIZE + FIFO_FRAME_BACKLOG * 4 + 2 + 1 + 4 + 4 + 8;
 
     pub(crate) fn save_state(&self, writer: &mut crate::state::StateWriter) {
         writer.u32(self.buffer_start);
@@ -765,6 +757,7 @@ impl DacFifo {
     pub(crate) fn load_state(
         &mut self,
         reader: &mut crate::state::StateReader,
+        legacy: bool,
     ) -> Result<(), crate::EmulatorError> {
         self.buffer_start = reader.u32()?;
         self.clock_config = reader.u32()?;
@@ -786,8 +779,14 @@ impl DacFifo {
                 self.dma_requests.push_back(request);
             }
         }
-        let completed = usize::from(reader.u16()?).min(FIFO_FRAME_BACKLOG);
         self.completed_frames.clear();
+        if legacy {
+            self.fifo_holding = false;
+            self.fifo_hold = (0.0, 0.0);
+            self.output_frac = 0;
+            return Ok(());
+        }
+        let completed = usize::from(reader.u16()?).min(FIFO_FRAME_BACKLOG);
         for index in 0..FIFO_FRAME_BACKLOG {
             let left = reader.u16()?;
             let right = reader.u16()?;

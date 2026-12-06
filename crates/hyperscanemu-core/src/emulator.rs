@@ -114,6 +114,8 @@ impl Emulator {
         self.cpu.reset();
         self.bus.reset();
         self.resident = ResidentServices::new();
+        self.idle_pc = 0;
+        self.idle_steps = 0;
         self.bus.set_disc(self.disc.as_ref());
         self.framebuffer
             .resize(INITIAL_DISPLAY_WIDTH * INITIAL_DISPLAY_HEIGHT, 0);
@@ -220,6 +222,7 @@ impl Emulator {
     }
 
     pub fn step(&mut self) -> Result<StepOutcome, EmulatorError> {
+        let frame = self.bus.frame_sequence();
         self.trace_step();
         self.bus
             .set_execution_context(self.cpu.pc(), self.cpu.register(3).unwrap_or(0));
@@ -240,7 +243,7 @@ impl Emulator {
             self.bus.service_cd(disc)?;
         }
         self.deliver_interrupts()?;
-        self.fast_forward_idle()?;
+        self.fast_forward_idle(frame)?;
         Ok(outcome)
     }
 
@@ -348,7 +351,7 @@ impl Emulator {
         Ok(())
     }
 
-    fn fast_forward_idle(&mut self) -> Result<(), EmulatorError> {
+    fn fast_forward_idle(&mut self, frame: u64) -> Result<(), EmulatorError> {
         // Idle-loop fast-forward: a spin parked at one PC that only reads
         // devices makes no progress until the next peripheral event, so
         // advancing the bus by that wait is equivalent to stepping every
@@ -362,13 +365,16 @@ impl Emulator {
             self.idle_steps = 0;
         }
         if self.idle_steps >= IDLE_FAST_FORWARD_STEPS {
-            if let Some(cycles) = self.bus.cycles_until_next_event() {
-                self.bus.tick(cycles)?;
-                if let Some(disc) = &self.disc {
-                    self.bus.service_cd(disc)?;
+            self.idle_steps = 0;
+            if self.bus.frame_sequence() == frame && !self.cpu.interrupt_ready() {
+                if let Some(cycles) = self.bus.cycles_until_next_event() {
+                    self.bus.tick(cycles)?;
+                    if let Some(disc) = &self.disc {
+                        self.bus.service_cd(disc)?;
+                    }
+                    self.deliver_interrupts()?;
                 }
             }
-            self.idle_steps = 0;
         }
         Ok(())
     }
@@ -392,9 +398,10 @@ impl Emulator {
     }
 
     pub fn run_frame(&mut self) -> Result<(), EmulatorError> {
-        let cycles = self.bus.cycles_until_frame_end();
-        let instructions = cycles.div_ceil(cycles_per_instruction());
-        self.run_instructions(instructions)?;
+        let frame = self.bus.frame_sequence();
+        while self.bus.frame_sequence() == frame {
+            self.step()?;
+        }
         let (width, height) = self.bus.render_frame(&mut self.framebuffer)?;
         self.bus.drain_audio_samples(&mut self.audio_samples);
         self.display_width = width;
@@ -441,15 +448,17 @@ impl Emulator {
         }
     }
 
-    pub const STATE_SIZE: usize = 8
+    const STATE_PREFIX_SIZE: usize = 8
         + 8
         + 4
         + 4
         + 8
         + DISPLAY_WIDTH * DISPLAY_HEIGHT * 4
         + InputState::STATE_SIZE
-        + Score7::STATE_SIZE
-        + Bus::STATE_SIZE;
+        + Score7::STATE_SIZE;
+    pub const STATE_SIZE: usize = Self::STATE_PREFIX_SIZE + Bus::STATE_SIZE + 4 + 4;
+    /// Fixed payload length used by version 1 firmware-boot states.
+    pub const LEGACY_LLE_STATE_SIZE: usize = Self::STATE_PREFIX_SIZE + Bus::LEGACY_STATE_SIZE;
 
     /// Serialize the complete machine state (CPU, memory, peripherals, video
     /// output). Transient output buffers such as the audio queue are rebuilt by
@@ -465,6 +474,8 @@ impl Emulator {
         self.input.save_state(&mut writer);
         self.cpu.save_state(&mut writer);
         self.bus.save_state(&mut writer);
+        writer.u32(self.idle_pc);
+        writer.u32(self.idle_steps);
         if self.boot_mode == BootMode::Hle {
             self.resident.save_state(&mut writer);
         }
@@ -475,6 +486,17 @@ impl Emulator {
     /// into scratch copies first, so a rejected state leaves the running
     /// machine untouched.
     pub fn deserialize(&mut self, bytes: &[u8]) -> Result<(), EmulatorError> {
+        let legacy =
+            self.boot_mode == BootMode::Firmware && bytes.len() == Self::LEGACY_LLE_STATE_SIZE;
+        if !legacy && bytes.len() != self.state_size() {
+            return Err(EmulatorError::InvalidSaveState(
+                if bytes.len() < self.state_size() {
+                    "the state buffer is truncated"
+                } else {
+                    "the state buffer has unexpected trailing data"
+                },
+            ));
+        }
         let mut reader = crate::state::StateReader::new(bytes);
         let disc = reader.u64()?;
         let firmware = reader.u64()?;
@@ -508,13 +530,25 @@ impl Emulator {
         let mut cpu = self.cpu.clone();
         cpu.load_state(&mut reader)?;
         let mut bus = self.bus.clone();
-        bus.load_state(&mut reader)?;
+        bus.load_state(&mut reader, legacy)?;
+        let (idle_pc, idle_steps) = if legacy {
+            (0, 0)
+        } else {
+            let pc = reader.u32()?;
+            let steps = reader.u32()?;
+            if steps >= IDLE_FAST_FORWARD_STEPS {
+                return Err(EmulatorError::InvalidSaveState("invalid idle-loop counter"));
+            }
+            (pc, steps)
+        };
         if self.boot_mode == BootMode::Hle {
             self.resident = ResidentServices::read_state(&mut reader)?;
         }
 
         self.cpu = cpu;
         self.bus = bus;
+        self.idle_pc = idle_pc;
+        self.idle_steps = idle_steps;
         self.framebuffer = framebuffer;
         self.audio_samples.clear();
         self.uart_output.clear();
@@ -673,6 +707,38 @@ mod tests {
                 ResidentError::UnhandledResidentEntry { pc: 0x0800 }
             ))
         );
+    }
+
+    #[test]
+    fn hle_card_block_services_read_back_written_bytes() {
+        let mut emulator = test_hle();
+        emulator.insert_card(CardImage::from_bytes(&[0; crate::CARD_SIZE]).unwrap());
+        emulator.bus.load_dram(ASSET_BUFFER, &[0xa5, 0x5a]).unwrap();
+        assert_eq!(
+            call_service(&mut emulator, entry::CARD_WRITE, [ASSET_BUFFER, 10, 2]),
+            1
+        );
+        let buffer = call_service(&mut emulator, entry::CARD_READ, [10, 2, 0]);
+        assert_eq!(emulator.bus.read_u8(buffer).unwrap(), 0xa5);
+        assert_eq!(emulator.bus.read_u8(buffer + 1).unwrap(), 0x5a);
+    }
+
+    #[test]
+    fn frame_advance_counts_time_skipped_by_idle_fast_forward() {
+        let mut emulator = test_hle();
+        emulator
+            .cpu
+            .set_control_register(crate::cpu::CR_PSR, 0)
+            .unwrap();
+        call_service(&mut emulator, entry::DELAY, [0, 0, 0]);
+        let remaining = emulator.bus.cycles_until_frame_end();
+        let before = emulator.bus.frame_sequence();
+
+        emulator.run_frame().unwrap();
+
+        assert_eq!(emulator.bus.frame_sequence(), before + 1);
+        assert!(emulator.bus.cycles_until_frame_end() >= remaining);
+        assert_eq!(emulator.cpu.pc(), BLOCKED_MAGIC);
     }
 
     #[test]
