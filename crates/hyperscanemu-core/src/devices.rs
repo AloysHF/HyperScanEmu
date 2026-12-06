@@ -486,6 +486,10 @@ impl Spg290Devices {
         self.i2c.set_input(input);
     }
 
+    pub(crate) fn input(&self) -> InputState {
+        self.i2c.input
+    }
+
     pub fn insert_card(&mut self, card: CardImage) -> Option<CardImage> {
         self.card.insert(card)
     }
@@ -581,7 +585,7 @@ impl Spg290Devices {
         self.cd.disc_sector_count()
     }
 
-    fn active_interrupts(&self) -> u64 {
+    pub(crate) fn active_interrupts(&self) -> u64 {
         let mut sources = 0;
         if self.i2c.interrupt_pending() {
             sources |= 1_u64 << I2C_INTERRUPT_SOURCE;

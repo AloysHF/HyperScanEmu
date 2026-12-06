@@ -66,8 +66,10 @@ resident services natively (`resident_services.rs`):
   and sprite updates, then acknowledges the PPU. Native callbacks preserve
   the interrupted computation registers and re-enter service dispatch when
   returning to a firmware trampoline;
-- file API: open/read/close over ISO 9660 extents plus the filesystem
-  status, mode and query services;
+- file API: open, read and close over ISO 9660 extents;
+- input: the controller services (`0x8f0` through `0x914`) configure the
+  requested ports and publish current button and axis reports in guest
+  DRAM. HLE completes these reads synchronously;
 - card reader: the RFID reader cluster (`0x80c` through `0x854`) models the
   initialization delay, power calls, presence, UID and block read/write.
   Data accesses use the inserted card image;

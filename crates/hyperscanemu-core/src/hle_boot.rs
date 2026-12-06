@@ -73,10 +73,7 @@ const HANDOFF_REGISTERS: [(usize, u32); 23] = [
 /// MMIO register values measured at the BIOS-to-game handoff. The BIOS
 /// configures interrupts, video, timers, clocks and the memory interface
 /// during boot; retail titles rely on that state without reprogramming
-/// all of it. Values from a Spider-Man reference run; see
-/// `tmp/project-status.md`.
-// Measured firmware handoff MMIO register values (Spider-Man LLE run).
-// Configuration state the BIOS leaves behind; see tmp/project-status.md.
+/// all of it. These values were measured during a Spider-Man reference run.
 const HANDOFF_MMIO_REGISTERS: [(u32, &[u32]); 77] = [
     (
         0x08010000,
@@ -585,6 +582,7 @@ pub fn boot(cpu: &mut Score7, bus: &mut Bus, disc: &DiscImage) -> Result<(), Emu
         let _ = bus.write_u32(0x0821_006c + (timer as u32) * 4, 1);
     }
     bus.initialize_cd_handoff(file.lba, file.size.div_ceil(crate::USER_DATA_SIZE as u32));
+    crate::resident_services::ResidentServices::reset_pad_configuration(bus)?;
     cpu.set_pc(GAME_ENTRY);
     Ok(())
 }

@@ -405,8 +405,16 @@ impl Bus {
         self.devices.take_pending_interrupts()
     }
 
+    pub(crate) fn active_interrupts(&self) -> u64 {
+        self.devices.active_interrupts()
+    }
+
     pub fn set_input(&mut self, input: InputState) {
         self.devices.set_input(input);
+    }
+
+    pub(crate) fn input(&self) -> InputState {
+        self.devices.input()
     }
 
     /// Whether a card image is inserted.

@@ -87,6 +87,9 @@ const TIMER2_GATE: u32 = 0x0821_0074;
 const TIMER_OVERFLOW: u32 = 1 << 26;
 const TIMER_ACK: u32 = 0x8c00_0000;
 const DAC_ACK: u32 = 0xc007;
+const PAD_REPORT_COUNT: u32 = 0xa004_129c;
+const PAD_PORT_MASK: u32 = 0xa004_12a0;
+const PAD_REPORTS: u32 = 0xa004_903c;
 const FILE_SLOTS: usize = 32;
 const IRQ_FRAME_SLOTS: usize = 64;
 const LEGACY_STATE_VERSION: u32 = 1;
@@ -103,12 +106,10 @@ pub mod entry {
     pub const FILE_OPEN: u32 = 0x089c;
     pub const FILE_READ: u32 = 0x08a8;
     pub const FILE_CLOSE: u32 = 0x08c0;
-    pub const FILE_INFO: u32 = 0x0908;
-    pub const FILE_QUERY: u32 = 0x0914;
-    /// Filesystem status query returning BIOS data-area pointers.
-    pub const FS_STATUS: u32 = 0x08fc;
-    /// Filesystem mode configuration (mode 1-4 plus a context value).
-    pub const FS_CONFIGURE: u32 = 0x08f0;
+    pub const PAD_CONFIGURE: u32 = 0x08f0;
+    pub const PAD_READ: u32 = 0x08fc;
+    pub const PAD_RESET: u32 = 0x0908;
+    pub const PAD_READY: u32 = 0x0914;
     /// Critical-section enter/leave pair (measured bodies are flag waits).
     pub const CRITICAL_ENTER: u32 = 0x0890;
     pub const CRITICAL_LEAVE: u32 = 0x08cc;
@@ -374,10 +375,10 @@ impl ResidentServices {
                 | entry::FILE_OPEN
                 | entry::FILE_READ
                 | entry::FILE_CLOSE
-                | entry::FILE_INFO
-                | entry::FILE_QUERY
-                | entry::FS_STATUS
-                | entry::FS_CONFIGURE
+                | entry::PAD_CONFIGURE
+                | entry::PAD_READ
+                | entry::PAD_RESET
+                | entry::PAD_READY
                 | entry::CRITICAL_ENTER
                 | entry::CRITICAL_LEAVE
                 | entry::MODE_QUERY
@@ -469,13 +470,6 @@ impl ResidentServices {
                 cpu.set_register(4, status)?;
                 self.return_register(cpu, entry)
             }
-            // File-info services return success with conservative values
-            // until a title is observed to depend on richer results.
-            entry::FILE_INFO => {
-                cpu.set_register(4, 0)?;
-                cpu.set_register(5, 2)?;
-                self.return_register(cpu, entry)
-            }
             entry::CARD_READER_INIT => {
                 let saved = bus.read_u32(DELAY_TICKS)?;
                 let return_addr = cpu.register(3).unwrap_or(0);
@@ -497,18 +491,19 @@ impl ResidentServices {
                 cpu.set_pc(BLOCKED_MAGIC);
                 Ok(())
             }
-            // Filesystem mode configuration: measured body stores the
-            // context value and the clamped mode into firmware fields.
-            entry::FS_CONFIGURE => {
-                let mode = cpu.register(4).unwrap_or(0).clamp(1, 4);
-                let value = cpu.register(5).unwrap_or(0);
-                bus.write_u32(0xa004_12a0, value)?;
-                bus.write_u32(0xa004_129c, mode)?;
+            entry::PAD_CONFIGURE => {
+                let reports = (cpu.register(4).unwrap_or(0) as i32).clamp(1, 4) as u32;
+                let ports = cpu.register(5).unwrap_or(0);
+                bus.write_u32(PAD_REPORT_COUNT, reports)?;
+                bus.write_u32(PAD_PORT_MASK, ports)?;
                 cpu.set_register(4, 0)?;
                 self.return_register(cpu, entry)
             }
-            // USB-controller configuration: the measured body stores 256
-            // into the controller's register window.
+            entry::PAD_RESET => {
+                Self::reset_pad_configuration(bus)?;
+                cpu.set_register(4, 0)?;
+                self.return_register(cpu, entry)
+            }
             entry::TIMER2_REGISTER => {
                 let handler = cpu.register(4).unwrap_or(0);
                 if handler == 0 {
@@ -568,17 +563,12 @@ impl ResidentServices {
                 cpu.set_register(4, status)?;
                 self.return_register(cpu, entry)
             }
-            // Filesystem status: measured returns are pointers into the
-            // firmware data area plus a status word; the area exists in
-            // guest DRAM (zeroed until a title's use is understood).
-            entry::FS_STATUS => {
-                cpu.set_register(4, 0xa004_903c)?;
-                cpu.set_register(5, 2)?;
-                cpu.set_register(6, 0xa004_9048)?;
-                cpu.set_register(7, 0xa004_9044)?;
+            entry::PAD_READ => {
+                Self::write_pad_reports(bus)?;
+                cpu.set_register(4, PAD_REPORTS)?;
                 self.return_register(cpu, entry)
             }
-            entry::FILE_QUERY => {
+            entry::PAD_READY => {
                 cpu.set_register(4, 1)?;
                 self.return_register(cpu, entry)
             }
@@ -660,6 +650,35 @@ impl ResidentServices {
                 ResidentError::UnhandledResidentEntry { pc: other },
             )),
         }
+    }
+
+    pub(crate) fn reset_pad_configuration(bus: &mut Bus) -> Result<(), EmulatorError> {
+        bus.write_u32(PAD_REPORT_COUNT, 2)?;
+        bus.write_u32(PAD_PORT_MASK, 3)
+    }
+
+    fn write_pad_reports(bus: &mut Bus) -> Result<(), EmulatorError> {
+        let count = bus.read_u32(PAD_REPORT_COUNT)? as usize;
+        let mask = bus.read_u32(PAD_PORT_MASK)?;
+        let controllers = bus.input().controllers;
+        let ports = (0..4).filter(|port| mask & (1 << port) != 0).take(count);
+        for (index, port) in ports.enumerate() {
+            // The high byte identifies the port, or 0xff for an absent pad.
+            let (buttons, axes) = match controllers.get(port) {
+                Some(controller) => {
+                    let [first, second, y, x] = controller.packet();
+                    (
+                        u32::from_le_bytes([first, second, 0, port as u8]),
+                        u32::from(u16::from_le_bytes([y, x])),
+                    )
+                }
+                None => (0xff00_0000, 0x7f7f),
+            };
+            let report = PAD_REPORTS + index as u32 * 8;
+            bus.write_u32(report, buttons)?;
+            bus.write_u32(report + 4, axes)?;
+        }
+        Ok(())
     }
 
     /// Saved program counters of the in-flight delivery frames.

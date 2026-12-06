@@ -330,10 +330,16 @@ impl Emulator {
         let mut pending = self.bus.take_pending_interrupts();
         if self.boot_mode == BootMode::Hle {
             pending |= self.resident.carry();
+            let delivery_allowed = pending != 0 && self.resident.delivery_allowed(&self.cpu);
+            if delivery_allowed {
+                // A native callback can acknowledge an interrupt that
+                // raised the same source again while delivery was deferred.
+                pending &= self.bus.active_interrupts();
+            }
             // Deliver at most one source per step, highest vector first like
             // the CPU's arbitration, and only while interrupts are enabled;
             // everything else stays pending until the handler returns.
-            if pending != 0 && self.resident.delivery_allowed(&self.cpu) {
+            if pending != 0 && delivery_allowed {
                 let source = 63 - pending.leading_zeros();
                 let source = u8::try_from(source).unwrap_or(0);
                 // Delivered or dropped (no handler): the source leaves the
@@ -769,6 +775,7 @@ mod tests {
             .resident
             .deliver_irq(&mut emulator.cpu, &mut emulator.bus, SPU_INTERRUPT_SOURCE)
             .unwrap();
+        emulator.resident.set_carry(1_u64 << SPU_INTERRUPT_SOURCE);
         emulator.cpu.set_pc(IRQ_RETURN_MAGIC);
 
         emulator.step().unwrap();
@@ -911,6 +918,34 @@ mod tests {
         let buffer = call_service(&mut emulator, 0x0848, [10, 2, 0]);
         assert_eq!(emulator.bus.read_u8(buffer).unwrap(), 0xa5);
         assert_eq!(emulator.bus.read_u8(buffer + 1).unwrap(), 0x5a);
+    }
+
+    #[test]
+    fn hle_pad_services_report_live_buttons_and_axes_in_port_order() {
+        let mut emulator = test_hle();
+        let mut input = InputState::default();
+        input.controllers[0].set_button(crate::ControllerButton::Start, true);
+        input.controllers[0].analog_x = 0x55;
+        input.controllers[1].set_button(crate::ControllerButton::Green, true);
+        input.controllers[1].analog_y = 0xf2;
+        emulator.set_input(input);
+
+        assert_eq!(call_service(&mut emulator, 0x0914, [0; 3]), 1);
+        let reports = call_service(&mut emulator, 0x08fc, [0; 3]);
+        assert_eq!(reports, 0xa004_903c);
+        assert_eq!(emulator.bus.read_u32(reports).unwrap(), 0x0000_0002);
+        assert_eq!(emulator.bus.read_u32(reports + 4).unwrap(), 0x557f);
+        assert_eq!(emulator.bus.read_u32(reports + 8).unwrap(), 0x0100_8000);
+        assert_eq!(emulator.bus.read_u32(reports + 12).unwrap(), 0x7ff2);
+
+        call_service(&mut emulator, 0x08f0, [1, 2, 0]);
+        call_service(&mut emulator, 0x08fc, [0; 3]);
+        assert_eq!(emulator.bus.read_u32(reports).unwrap(), 0x0100_8000);
+        emulator.set_input(InputState::default());
+        call_service(&mut emulator, 0x0908, [0; 3]);
+        call_service(&mut emulator, 0x08fc, [0; 3]);
+        assert_eq!(emulator.bus.read_u32(reports).unwrap(), 0);
+        assert_eq!(emulator.bus.read_u32(reports + 8).unwrap(), 0x0100_0000);
     }
 
     #[test]
