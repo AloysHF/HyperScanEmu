@@ -24,9 +24,13 @@ Longer 3600-frame standalone runs used one revision per title and
 scripted Start and Green button presses. Ben 10 and IWL displayed their
 main menus. Spider-Man displayed its loading screen, and Marvel Heroes
 and X-Men displayed opening graphics. All five produced nonzero
-44.1 kHz stereo PCM samples. Complete gameplay, audio accuracy, and
-RFID save/load flows still need qualification before HLE can replace
-firmware boot.
+44.1 kHz stereo PCM samples. Marvel Heroes and Spider-Man reached
+their main menus in 6500-frame runs. In libretro, directional input
+changed the selected menu option in Ben 10 and IWL after restoring
+the same save state used for the no-input run.
+
+Complete gameplay, audio accuracy, and RFID save/load flows still need
+qualification before HLE can replace firmware boot.
 
 ## Firmware (LLE) boot
 

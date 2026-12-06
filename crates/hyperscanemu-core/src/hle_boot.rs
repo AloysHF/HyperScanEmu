@@ -74,7 +74,7 @@ const HANDOFF_REGISTERS: [(usize, u32); 23] = [
 /// configures interrupts, video, timers, clocks and the memory interface
 /// during boot; retail titles rely on that state without reprogramming
 /// all of it. These values were measured during a Spider-Man reference run.
-const HANDOFF_MMIO_REGISTERS: [(u32, &[u32]); 77] = [
+const HANDOFF_MMIO_REGISTERS: [(u32, &[u32]); 78] = [
     (
         0x08010000,
         &[
@@ -131,6 +131,7 @@ const HANDOFF_MMIO_REGISTERS: [(u32, &[u32]); 77] = [
             0x00000000,
         ],
     ),
+    (0x08030000, &[0x00001105, 0x0000001c, 0x00000002]),
     (
         0x08050000,
         &[
@@ -625,6 +626,7 @@ mod tests {
         assert_eq!(cpu.register(29), Some(GAME_STACK_POINTER));
         assert_eq!(cpu.register(4), Some(GAME_ENTRY));
         assert_eq!(cpu.register(0), Some(0xa0ff_ff58));
+        assert_eq!(bus.read_u32(crate::video::TVE_CONTROL).unwrap(), 0x1105);
         assert_eq!(
             cpu.control_register(crate::cpu::CR_EXCEPTION_VECTOR),
             Some(HANDOFF_VECTOR_BASE)

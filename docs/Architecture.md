@@ -75,10 +75,10 @@ resident services natively (`resident_services.rs`):
   Data accesses use the inserted card image;
 - helper services: DMA setup, memory-control unlock, critical sections and
   the OS version query;
-- boot state: the measured handoff MMIO register file, write-only timer
-  gates, and the post-identification CD servo state. The seek address
-  is derived from the executable's first sector. The spindle position and
-  next DMA sector reflect the completed executable load.
+- boot state: the measured handoff MMIO register file, including the
+  640×480 TV encoder mode, write-only timer gates, and CD servo state.
+  The seek address is derived from the executable's first sector. The
+  spindle position and next DMA sector reflect the completed load.
 
 HLE dispatches the modeled entry points and returns a structured diagnostic
 with the target address for unimplemented entries. Reset clears the native
