@@ -17,18 +17,15 @@
 </p>
 
 HyperScanEmu is an evidence-driven, clean-room Rust emulator for the Mattel
-HyperScan. It boots the retail BIOS and reaches a retail game's loading screen
-with real media attached. Opening animation, title/menu, and retail gameplay are
-not yet validated.
-
-The HyperScan is a 2006 Mattel home console built around the Sunplus SPG290
-SoC (S+Core 7 CPU). Games ship on CD with optional RFID save cards. The
-selected strategy is low-level emulation of the firmware-visible hardware.
+HyperScan, a console built around the Sunplus SPG290 with CD games and RFID
+cards. Game playback boots through native firmware services (HLE) without
+either BIOS file. See [Game Compatibility](docs/Game-Compatibility.md) for
+the tested titles and gameplay milestones.
 
 ## Features
 
 - **SPG290 LLE core** — checked memory bus, S+Core 7 interpreter, deterministic peripheral scheduling
-- **Firmware boot** — 32 KiB internal ROM plus 1 MiB HyperScan BIOS with structured unknown-instruction / MMIO stops
+- **Firmware-free boot** — native HLE loads the game and provides the firmware services it calls
 - **Disc packages** — raw `MODE1/2352` BIN, single-track CUE, and ZIP loading with ISO/UDF validation
 - **CD servo** — timed sector DMA, analog feedback, and single-track Q subchannel synthesis
 - **Display** — TVE direct frames plus PPU bitmap, character, and sprite layers (640×480 output)
@@ -36,8 +33,8 @@ selected strategy is low-level emulation of the firmware-visible hardware.
 - **Audio** — 54 MHz DAC ring-buffer DMA and 24 SPU voices with PCM and ADPCM playback
 - **RFID cards** — 120-byte card protocol on GPIO with dirty tracking
 - **Standalone frontend** — resizable window, fullscreen, keyboard gamepads, PNG screenshots
-- **libretro core** — RetroArch integration with firmware from the system directory
-- **Browser play** — EmulatorJS core compiled to WebAssembly, with a ready-to-use [online player](https://AloysHF.github.io/HyperScanEmu/play.html) that runs firmware and BIN/CUE images without uploading them
+- **libretro core** — RetroArch integration with per-game RFID card saves
+- **Browser play** — EmulatorJS core compiled to WebAssembly, with a ready-to-use [online player](https://AloysHF.github.io/HyperScanEmu/play.html) that runs disc images without uploading them
 - **Headless diagnostics** — `--inspect`, `--trace`, and headless frame runs without window or audio devices
 
 ## Usage
@@ -48,23 +45,12 @@ There are no subcommands. Pass the media path first:
 
 ```bash
 cargo run -p hyperscanemu --release -- game.cue
-cargo run -p hyperscanemu --release -- "game.zip" --system-dir system --scale 2
+cargo run -p hyperscanemu --release -- "game.zip" --scale 2
 ```
 
-Firmware is loaded from `<system-dir>/hyperscanemu/` with fixed, case-sensitive
-names:
-
-```text
-system/hyperscanemu/spg290.bin       32768 bytes
-system/hyperscanemu/hyperscan.bin  1048576 bytes
-```
-
-The emulator boots through HLE when both firmware files are absent or
-`--hle-boot` is passed. A partial, unreadable, or invalid firmware set
-reports a load error during automatic selection. HLE stops with a diagnostic
-when a game calls an unimplemented firmware service. See
-[Architecture](docs/Architecture.md) for the boot modes and
-[Game Compatibility](docs/Game-Compatibility.md) for firmware-free test results.
+Standalone game playback uses HLE. For diagnostics, pass `--trace` or
+`--lle-boot` to run legally dumped firmware from the paths in
+[Standalone Emulator](docs/Standalone-Emulator.md).
 
 Use `--card <PATH>` to insert a 120-byte RFID card image.
 
@@ -73,17 +59,9 @@ keyboard controls, headless capture, and diagnostic CLI workflows.
 
 ### RetroArch Mode
 
-Build the libretro core, rename it to `hyperscanemu_libretro.<ext>`, and place
-legally dumped firmware in the frontend system directory:
-
-```text
-<system>/hyperscanemu/spg290.bin       32768 bytes
-<system>/hyperscanemu/hyperscan.bin  1048576 bytes
-```
-
-The folder and file names are case-sensitive and the loader never searches
-other locations. The core boots through HLE when both files are absent.
-Partial, unreadable, or invalid firmware sets report a load error.
+Build the libretro core, rename it to `hyperscanemu_libretro.<ext>`, and load a
+disc package. The core boots through HLE. RetroArch can use a 120-byte RFID
+image as the content's `.srm` save.
 
 See the [RetroArch Core](docs/RetroArch-Core.md) guide for installation,
 loading content, and current limitations. Mobile and TV targets:
@@ -91,23 +69,21 @@ loading content, and current limitations. Mobile and TV targets:
 
 ### Browser (EmulatorJS)
 
-Open <https://AloysHF.github.io/HyperScanEmu/play.html>, pick a firmware ZIP
-containing `hyperscanemu/spg290.bin` and `hyperscanemu/hyperscan.bin`, then a
-`.bin` or CUE/BIN `.zip` disc image. Both run locally in the browser through the
-HyperScanEmu WebAssembly core; nothing is uploaded. See the
-[EmulatorJS Core](docs/EmulatorJS-Core.md) guide for embedding the core in your
-own EmulatorJS deployment, bundle contents, firmware placement, and controls.
+Open the [online player](https://AloysHF.github.io/HyperScanEmu/play.html) and
+select a `.bin` disc image or a CUE/BIN ZIP. The WebAssembly core runs the
+game locally. See [EmulatorJS Core](docs/EmulatorJS-Core.md) for embedding
+the core and importing RFID saves.
 
 ### Diagnostic CLI
 
 ```bash
 cargo run -p hyperscanemu -- <media.bin|media.cue|media.zip> --inspect
 cargo run -p hyperscanemu -- --system-dir system --trace <steps>
-cargo run -p hyperscanemu -- <media> --system-dir system \
+cargo run -p hyperscanemu -- <media> \
   --headless --frames <N> --output frame.ppm
-cargo run -p hyperscanemu -- <media> --system-dir system \
+cargo run -p hyperscanemu -- <media> \
   -S startup.png --screenshot-frames 300
-cargo run -p hyperscanemu -- <media> --hle-boot
+cargo run -p hyperscanemu -- <media> --system-dir system --lle-boot --headless --frames 300
 ```
 
 `HYPERSCANEMU_TRACE_BIOS_FETCH=1` additionally prints a BIOS-to-game handoff

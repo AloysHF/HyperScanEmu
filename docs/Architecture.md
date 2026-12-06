@@ -20,9 +20,8 @@ libretro adapter ---------------------+
 - `hyperscanemu-libretro` owns only the C ABI and frontend translation.
 
 The S+Core 7 interpreter and checked SPG290 hardware model are shared by
-both boot modes. Firmware LLE is the reference path for compatibility
-testing. The goal for the native HLE path is to run games through the same
-title, input, audio and persistence flows without either firmware ROM.
+both boot modes. Native HLE provides game playback. Standalone firmware
+LLE provides a reference for diagnostic comparisons.
 
 ```text
 S+Core 7 -> checked SPG290 bus -> DRAM / SRAM / internal ROM / BIOS
@@ -43,12 +42,11 @@ resolution, ZIP decompression and host files remain outside the device model.
 
 The machine boots one of two ways:
 
-- **Firmware LLE (default).** Both firmware ROMs are required; the S+Core 7
+- **Firmware LLE (standalone `--lle-boot`).** Both firmware ROMs are required; the S+Core 7
   interpreter executes the real BIOS from reset at `0x9f000000`. The BIOS
   initializes the peripherals, reads the disc TOC, loads `HYPER.EXE` flat to
   `0xa00901fc` and enters it at `0xa0091000`.
-- **HLE boot (`--hle-boot`, or automatically when both firmware files are
-  absent).** The core reproduces the measured BIOS-to-game handoff state
+- **HLE boot (default).** The core reproduces the measured BIOS-to-game handoff state
   without executing firmware: an ISO 9660 walk of the disc locates
   `HYPER.EXE`, loads it flat to `0xa00901fc`, and enters `0xa0091000` with
   the stack pointer `0x20000000` and the measured control-register state
@@ -66,7 +64,7 @@ resident services natively (`resident_services.rs`):
   and sprite updates, then acknowledges the PPU. Native callbacks preserve
   the interrupted computation registers and re-enter service dispatch when
   returning to a firmware trampoline;
-- file API: open, read and close over ISO 9660 extents;
+- file API: open, read, seek and close over ISO 9660 extents;
 - input: the controller services (`0x8f0` through `0x914`) configure the
   requested ports and publish current button and axis reports in guest
   DRAM. HLE completes these reads synchronously;
@@ -91,8 +89,13 @@ Game compatibility still depends on which firmware services each game uses.
 
 Setting `HYPERSCANEMU_TRACE_BIOS_FETCH=1` prints the handoff snapshot
 (registers, control registers, MMIO state, DRAM occupancy) and an end-of-run
-firmware-activity summary; `HYPERSCANEMU_HANDOFF_DRAM_DUMP=<path>` writes the
+firmware-activity summary in LLE; `HYPERSCANEMU_HANDOFF_DRAM_DUMP=<path>` writes the
 DRAM image captured at the handoff for offline analysis.
+
+Windowed and libretro playback advance one sixtieth of a second per
+frontend tick and deliver 735 stereo samples at 44.1 kHz. They present
+the latest completed hardware frame. Headless capture counts completed
+hardware frames and includes the PCM generated during each frame.
 
 ## Implementation notes
 

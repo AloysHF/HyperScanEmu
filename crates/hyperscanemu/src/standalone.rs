@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use hyperscanemu_core::{Emulator, Firmware, DISPLAY_HEIGHT, DISPLAY_WIDTH};
+use hyperscanemu_core::{Emulator, DISPLAY_HEIGHT, DISPLAY_WIDTH};
 use hyperscanemu_media::load_disc;
 use image::{ImageFormat, RgbImage};
 use minifb::{Key, KeyRepeat, ScaleMode, Window, WindowOptions};
@@ -13,25 +13,19 @@ use crate::cli::PlayOptions;
 
 const FRAMES_PER_SECOND: usize = 60;
 
-/// Load the firmware ROMs unless HLE boot is forced. `Ok(None)` selects the
-/// HLE boot path, which needs no firmware files.
-pub(crate) fn load_firmware(system_dir: &Path, force_hle: bool) -> Result<Option<Firmware>> {
-    if force_hle {
-        return Ok(None);
+pub(crate) fn new_emulator(system_dir: &Path, lle_boot: bool) -> Result<Emulator> {
+    if lle_boot {
+        let firmware = hyperscanemu_core::firmware::load(system_dir)
+            .context("--lle-boot requires the original firmware images")?;
+        Ok(Emulator::new(firmware))
+    } else {
+        Ok(Emulator::new_hle())
     }
-    let firmware = hyperscanemu_core::firmware::load_optional(system_dir)?;
-    if firmware.is_none() {
-        eprintln!("note: firmware files are absent; booting through HLE");
-    }
-    Ok(firmware)
 }
 
 pub(crate) fn run(options: PlayOptions) -> Result<()> {
     let disc = load_disc(&options.media)?;
-    let mut emulator = match load_firmware(&options.system_dir, options.hle_boot)? {
-        Some(firmware) => Emulator::new(firmware),
-        None => Emulator::new_hle(),
-    };
+    let mut emulator = new_emulator(&options.system_dir, options.lle_boot)?;
     emulator.attach_disc(disc);
     if let Some(path) = options.card.as_deref() {
         let bytes =
@@ -151,8 +145,9 @@ fn run_window(mut emulator: Emulator, options: &PlayOptions) -> Result<()> {
         }
         if !paused {
             emulator.set_input(crate::input::poll(&window));
-            emulator.run_frame()?;
-            title_frames += 1;
+            let previous_frame = emulator.frame_index();
+            emulator.run_frontend_frame()?;
+            title_frames += emulator.frame_index().wrapping_sub(previous_frame);
             if let Some(audio) = &audio {
                 audio.submit(emulator.audio_samples());
             }

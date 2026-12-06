@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="在浏览器中加载 Mattel HyperScan 光盘镜像与固件即可直接运行，无需安装。由 EmulatorJS 与 HyperScanEmu WebAssembly 核心驱动。">
+  <meta name="description" content="在浏览器中加载 Mattel HyperScan 光盘镜像即可直接运行，无需安装。由 EmulatorJS 与 HyperScanEmu WebAssembly 核心驱动。">
   <meta name="theme-color" content="#0A0E14">
   <title>在线试玩 HyperScan — HyperScanEmu</title>
   <link rel="stylesheet" href="css/style.css">
@@ -192,7 +192,7 @@
 
   <main class="play-main">
     <h1 class="play-title" data-i18n="title">在线试玩 <span>HyperScan</span></h1>
-    <p class="play-subtitle" data-i18n="subtitle">选择本机上的光盘镜像（<code>.bin</code> 或包含 CUE/BIN 的 <code>.zip</code>）和固件 ZIP，由 <strong>EmulatorJS</strong> 与 HyperScanEmu WebAssembly 核心在浏览器中直接运行，无需安装。</p>
+    <p class="play-subtitle" data-i18n="subtitle">选择本机上的光盘镜像（<code>.bin</code> 或包含 CUE/BIN 的 <code>.zip</code>），由 <strong>EmulatorJS</strong> 与 HyperScanEmu WebAssembly 核心在浏览器中直接运行，无需安装。</p>
 
     <div class="play-stage">
       <div id="game"></div>
@@ -203,16 +203,9 @@
       </div>
 
       <div id="play-picker" class="play-overlay">
-        <h2 data-i18n="picker-title">选择固件与游戏</h2>
-        <p data-i18n="picker-desc">固件 ZIP 必须包含 <code>hyperscanemu/spg290.bin</code>（32 KiB）和 <code>hyperscanemu/hyperscan.bin</code>（1 MiB）。光盘为单轨 <code>.bin</code>；CUE + BIN 请先打包成 ZIP。两个文件都选好后会自动启动。</p>
+        <h2 data-i18n="picker-title">选择游戏镜像</h2>
+        <p data-i18n="picker-desc">支持单轨 <code>.bin</code> 光盘，CUE + BIN 请先打包成 ZIP。</p>
         <div class="play-picker-files">
-          <div class="play-file">
-            <label class="btn btn-primary">
-              <span data-i18n="pick-firmware">选择固件 ZIP</span>
-              <input id="firmware-file" type="file" accept=".zip,application/zip" hidden>
-            </label>
-            <span id="firmware-name" class="play-file-name"></span>
-          </div>
           <div class="play-file">
             <label class="btn btn-primary">
               <span data-i18n="pick-game">选择游戏镜像</span>
@@ -230,10 +223,6 @@
         <p data-i18n="error-text">EmulatorJS 运行时未部署（缺少 <code>data/loader.js</code>）。请通过 Pages 部署流程生成 <code>site/data</code>，或直接使用独立版模拟器。</p>
       </div>
 
-      <div id="play-firmware-error" class="play-overlay" hidden>
-        <h2 data-i18n="firmware-error-title">无法读取固件 ZIP</h2>
-        <p data-i18n="firmware-error-text">固件 ZIP 解压失败。请确认文件完整，并包含 <code>hyperscanemu/spg290.bin</code> 与 <code>hyperscanemu/hyperscan.bin</code>。</p>
-      </div>
     </div>
 
     <div class="play-controls">
@@ -245,7 +234,7 @@
       <button id="play-reset" class="play-reset" type="button" data-i18n="reset" hidden>换一个游戏</button>
     </div>
 
-    <p class="play-note" data-i18n="note">在线试玩使用 <a href="https://emulatorjs.org" target="_blank" rel="noopener">EmulatorJS</a>，即时存档只保存在浏览器本地。固件与游戏数据不随本站分发，请使用自己合法持有的转储文件。想离线游玩？从 <a href="https://github.com/AloysHF/HyperScanEmu/releases" target="_blank" rel="noopener">Releases</a> 下载独立模拟器或 RetroArch 核心。</p>
+    <p class="play-note" data-i18n="note">在线试玩使用 <a href="https://emulatorjs.org" target="_blank" rel="noopener">EmulatorJS</a>，即时存档只保存在浏览器本地。请使用自己合法持有的光盘镜像。想离线游玩？从 <a href="https://github.com/AloysHF/HyperScanEmu/releases" target="_blank" rel="noopener">Releases</a> 下载独立模拟器或 RetroArch 核心。</p>
   </main>
 
   <script>
@@ -255,15 +244,14 @@
       var translations = {
         zh: {
           'meta-title': '在线试玩 HyperScan — HyperScanEmu',
-          'meta-desc': '在浏览器中加载 Mattel HyperScan 光盘镜像与固件即可直接运行，无需安装。由 EmulatorJS 与 HyperScanEmu WebAssembly 核心驱动。',
+          'meta-desc': '在浏览器中加载 Mattel HyperScan 光盘镜像即可直接运行，无需安装。由 EmulatorJS 与 HyperScanEmu WebAssembly 核心驱动。',
           'nav-back': '返回首页',
           'title': '在线试玩 <span>HyperScan</span>',
-          'subtitle': '选择本机上的光盘镜像（<code>.bin</code> 或包含 CUE/BIN 的 <code>.zip</code>）和固件 ZIP，由 <strong>EmulatorJS</strong> 与 HyperScanEmu WebAssembly 核心在浏览器中直接运行，无需安装。',
+          'subtitle': '选择本机上的光盘镜像（<code>.bin</code> 或包含 CUE/BIN 的 <code>.zip</code>），由 <strong>EmulatorJS</strong> 与 HyperScanEmu WebAssembly 核心在浏览器中直接运行，无需安装。',
           'status-title': '正在加载核心…',
           'status-desc': '首次启动需要下载 WebAssembly 核心，请稍候。',
-          'picker-title': '选择固件与游戏',
-          'picker-desc': '固件 ZIP 必须包含 <code>hyperscanemu/spg290.bin</code>（32 KiB）和 <code>hyperscanemu/hyperscan.bin</code>（1 MiB）。光盘为单轨 <code>.bin</code>；CUE + BIN 请先打包成 ZIP。两个文件都选好后会自动启动。',
-          'pick-firmware': '选择固件 ZIP',
+          'picker-title': '选择游戏镜像',
+          'picker-desc': '支持单轨 <code>.bin</code> 光盘，CUE + BIN 请先打包成 ZIP。',
           'pick-game': '选择游戏镜像',
           'picker-hint': '也可以把文件拖进窗口。文件只在浏览器本地处理，不会被上传。可玩的游戏见 <a href="https://github.com/AloysHF/HyperScanEmu/blob/master/docs/Game-Compatibility.md" target="_blank" rel="noopener">兼容进度</a>。',
           'error-title': '无法启动在线模拟器',
@@ -274,23 +262,19 @@
           'ctrl-select': '<kbd>Shift</kbd> SELECT',
           'ctrl-gamepad': '支持手柄与手机触屏',
           'reset': '换一个游戏',
-          'note': '在线试玩使用 <a href="https://emulatorjs.org" target="_blank" rel="noopener">EmulatorJS</a>，即时存档只保存在浏览器本地。固件与游戏数据不随本站分发，请使用自己合法持有的转储文件。想离线游玩？从 <a href="https://github.com/AloysHF/HyperScanEmu/releases" target="_blank" rel="noopener">Releases</a> 下载独立模拟器或 RetroArch 核心。',
-          'invalid-firmware': '固件必须是包含 hyperscanemu/spg290.bin 和 hyperscanemu/hyperscan.bin 的 .zip 文件。',
-          'firmware-error-title': '无法读取固件 ZIP',
-          'firmware-error-text': '固件 ZIP 解压失败。请确认文件完整，并包含 <code>hyperscanemu/spg290.bin</code> 与 <code>hyperscanemu/hyperscan.bin</code>。',
+          'note': '在线试玩使用 <a href="https://emulatorjs.org" target="_blank" rel="noopener">EmulatorJS</a>，即时存档只保存在浏览器本地。请使用自己合法持有的光盘镜像。想离线游玩？从 <a href="https://github.com/AloysHF/HyperScanEmu/releases" target="_blank" rel="noopener">Releases</a> 下载独立模拟器或 RetroArch 核心。',
           'invalid-game': '仅支持 .bin 光盘镜像或包含 CUE/BIN 的 .zip 文件。'
         },
         en: {
           'meta-title': 'Play HyperScan Online — HyperScanEmu',
-          'meta-desc': 'Load a Mattel HyperScan disc image and firmware in your browser, no install required. Powered by EmulatorJS and the HyperScanEmu WebAssembly core.',
+          'meta-desc': 'Load a Mattel HyperScan disc image in your browser, no install required. Powered by EmulatorJS and the HyperScanEmu WebAssembly core.',
           'nav-back': 'Back to Home',
           'title': 'Play <span>HyperScan</span> Online',
-          'subtitle': 'Pick a disc image (<code>.bin</code>, or a <code>.zip</code> containing CUE/BIN) and a firmware ZIP — <strong>EmulatorJS</strong> and the HyperScanEmu WebAssembly core run it right in the browser.',
+          'subtitle': 'Pick a disc image (<code>.bin</code>, or a <code>.zip</code> containing CUE/BIN) — <strong>EmulatorJS</strong> and the HyperScanEmu WebAssembly core run it right in the browser.',
           'status-title': 'Loading core…',
           'status-desc': 'The first launch downloads the WebAssembly core.',
-          'picker-title': 'Choose firmware and a game',
-          'picker-desc': 'The firmware ZIP must contain <code>hyperscanemu/spg290.bin</code> (32 KiB) and <code>hyperscanemu/hyperscan.bin</code> (1 MiB). The disc must be a single-track <code>.bin</code>; pack CUE + BIN into a ZIP first. The game starts as soon as both files are selected.',
-          'pick-firmware': 'Choose Firmware ZIP',
+          'picker-title': 'Choose a disc image',
+          'picker-desc': 'Choose a single-track <code>.bin</code> disc image or a ZIP containing the CUE and BIN.',
           'pick-game': 'Choose Disc Image',
           'picker-hint': 'You can also drop files onto the window. Files are processed locally in your browser and never uploaded. See the <a href="https://github.com/AloysHF/HyperScanEmu/blob/master/docs/Game-Compatibility.md" target="_blank" rel="noopener">compatibility list</a> for playable titles.',
           'error-title': 'Unable to start the online emulator',
@@ -301,10 +285,7 @@
           'ctrl-select': '<kbd>Shift</kbd> SELECT',
           'ctrl-gamepad': 'Gamepad and touch controls supported',
           'reset': 'Play another game',
-          'note': 'Online play uses <a href="https://emulatorjs.org" target="_blank" rel="noopener">EmulatorJS</a>; save states stay in your browser only. Firmware and game data are not distributed with this site, so use your own legally dumped files. Prefer playing offline? Download the standalone emulator or the RetroArch core from <a href="https://github.com/AloysHF/HyperScanEmu/releases" target="_blank" rel="noopener">Releases</a>.',
-          'invalid-firmware': 'The firmware must be a .zip containing hyperscanemu/spg290.bin and hyperscanemu/hyperscan.bin.',
-          'firmware-error-title': 'Unable to read the firmware ZIP',
-          'firmware-error-text': 'The firmware ZIP could not be unpacked. Make sure the file is intact and contains <code>hyperscanemu/spg290.bin</code> and <code>hyperscanemu/hyperscan.bin</code>.',
+          'note': 'Online play uses <a href="https://emulatorjs.org" target="_blank" rel="noopener">EmulatorJS</a>; save states stay in your browser only. Use your own legally dumped disc images. Prefer playing offline? Download the standalone emulator or the RetroArch core from <a href="https://github.com/AloysHF/HyperScanEmu/releases" target="_blank" rel="noopener">Releases</a>.',
           'invalid-game': 'Only .bin disc images or .zip archives containing CUE/BIN are supported.'
         }
       };
@@ -343,20 +324,15 @@
       }
 
       var RUNTIME_PATH = 'data/';
-      var FIRMWARE_EXTENSIONS = /\.zip$/i;
       var GAME_EXTENSIONS = /\.(bin|zip)$/i;
       var stage = document.querySelector('.play-stage');
       var status = document.getElementById('play-status');
       var picker = document.getElementById('play-picker');
       var pickerError = document.getElementById('play-picker-error');
       var error = document.getElementById('play-error');
-      var firmwareError = document.getElementById('play-firmware-error');
-      var firmwareInput = document.getElementById('firmware-file');
       var gameInput = document.getElementById('game-file');
-      var firmwareName = document.getElementById('firmware-name');
       var gameName = document.getElementById('game-name');
       var resetButton = document.getElementById('play-reset');
-      var firmwareFile = null;
       var gameFile = null;
       var booted = false;
 
@@ -368,67 +344,12 @@
         show(pickerError);
       }
 
-      // EmulatorJS 4.2.x writes every BIOS archive entry to the content
-      // directory as a bare file name, which loses the hyperscanemu/ folder the
-      // core looks for. Replace the BIOS step so each entry lands at its
-      // archive path. The hook runs on the "ready" event, before the start
-      // button can be pressed.
-      function installFirmwareLoader(file) {
-        window.EJS_ready = function () {
-          var emulator = window.EJS_emulator;
-          emulator.downloadBios = function () {
-            return readFirmware(emulator, file).catch(function (reason) {
-              console.error(reason);
-              show(firmwareError);
-            });
-          };
-        };
-      }
-
-      function readFirmware(emulator, file) {
-        var label = emulator.localization('Decompress Game BIOS');
-        return file.arrayBuffer().then(function (buffer) {
-          var compression = new window.EJS_COMPRESSION(emulator);
-          emulator.textElem.innerText = label;
-          return compression.decompress(new Uint8Array(buffer), function (text, progress) {
-            if (progress) emulator.textElem.innerText = label + text;
-          });
-        }).then(function (entries) {
-          if (!entries || entries['!!notCompressedData']) {
-            throw new Error('firmware archive is not a readable ZIP');
-          }
-          var fs = emulator.gameManager.FS;
-          Object.keys(entries).forEach(function (entry) {
-            writeFirmwareEntry(fs, entry, entries[entry]);
-          });
-        });
-      }
-
-      function writeFirmwareEntry(fs, entry, data) {
-        if (entry.charAt(entry.length - 1) === '/') return;
-        var segments = entry.split('/');
-        if (segments.some(function (segment) {
-          return segment === '' || segment === '.' || segment === '..';
-        })) return;
-        var directory = '';
-        for (var i = 0; i < segments.length - 1; i += 1) {
-          directory += '/' + segments[i];
-          try {
-            fs.mkdir(directory);
-          } catch (error) {
-            // mkdir throws when the directory already exists.
-          }
-        }
-        fs.writeFile('/' + entry, new Uint8Array(data));
-      }
-
       function maybeBoot() {
-        if (!(firmwareFile && gameFile)) return;
+        if (!gameFile) return;
         if (booted) return;
         booted = true;
         hide(picker);
         hide(error);
-        hide(firmwareError);
         hide(pickerError);
         show(status);
 
@@ -445,7 +366,6 @@
         // Only zh-CN is deployed next to the runtime; other languages use the
         // built-in English UI.
         if (currentLang === 'zh') window.EJS_language = 'zh-CN';
-        installFirmwareLoader(firmwareFile);
 
         var runtime = document.createElement('script');
         runtime.src = RUNTIME_PATH + 'loader.js';
@@ -460,21 +380,6 @@
         };
         document.body.appendChild(runtime);
       }
-
-      firmwareInput.addEventListener('change', function () {
-        var file = firmwareInput.files && firmwareInput.files[0];
-        if (!file) return;
-        if (!FIRMWARE_EXTENSIONS.test(file.name)) {
-          firmwareFile = null;
-          firmwareName.textContent = '';
-          fail('invalid-firmware');
-        } else {
-          firmwareFile = file;
-          firmwareName.textContent = file.name;
-          hide(pickerError);
-        }
-        maybeBoot();
-      });
 
       gameInput.addEventListener('change', function () {
         var file = gameInput.files && gameInput.files[0];
@@ -518,11 +423,7 @@
         if (booted) return;
         var file = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
         if (!file) return;
-        if (FIRMWARE_EXTENSIONS.test(file.name) && !firmwareFile) {
-          firmwareFile = file;
-          firmwareName.textContent = file.name;
-          hide(pickerError);
-        } else if (GAME_EXTENSIONS.test(file.name)) {
+        if (GAME_EXTENSIONS.test(file.name)) {
           gameFile = file;
           gameName.textContent = file.name;
           hide(pickerError);

@@ -5,7 +5,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>HyperScanEmu — Mattel HyperScan Emulator</title>
-  <meta name="description" content="HyperScanEmu — 用 Rust 编写的 Mattel HyperScan 模拟器。SPG290 低级仿真，可启动零售 BIOS 与游戏加载画面。">
+  <meta name="description" content="HyperScanEmu 是用 Rust 编写的 Mattel HyperScan 模拟器，无需 BIOS 即可启动游戏光盘镜像。">
   <meta name="theme-color" content="#0A0E14">
   <link rel="stylesheet" href="css/style.css">
 </head>
@@ -48,7 +48,7 @@
         <span class="hero-title-line accent">Emulator</span>
       </h1>
       <p class="hero-subtitle" data-i18n="hero-subtitle">让 2006 年的 Mattel HyperScan 在现代设备上重生</p>
-      <p class="hero-desc" data-i18n="hero-desc">用 Rust 编写的 SPG290 低级仿真（LLE）模拟器，启动真实固件与零售光盘镜像，抵达游戏加载画面</p>
+      <p class="hero-desc" data-i18n="hero-desc">用 Rust 编写的 Mattel HyperScan 模拟器，直接启动游戏光盘镜像，无需 BIOS 文件</p>
       <div class="hero-badges">
         <img src="https://img.shields.io/github/v/release/AloysHF/HyperScanEmu?style=for-the-badge" alt="Release">
         <img src="https://img.shields.io/badge/license-BSD%203--Clause-blue?style=for-the-badge" alt="License">
@@ -91,13 +91,8 @@
         <div class="about-text fade-in-up">
           <h2 data-i18n="about-title">何为 HyperScan？</h2>
           <p data-i18n="about-p1">Mattel HyperScan 是 2006 年发售的家用游戏主机，核心是 <strong>Sunplus SPG290</strong> SoC（S+Core 7 CPU）。游戏以光盘发行，并可选配 RFID 存档卡。</p>
-          <p data-i18n="about-p2">这台主机生命周期短暂、资料稀缺。HyperScanEmu 选择<strong>固件可见硬件的低级仿真</strong>路线：不猜测私有服务 ABI，而是逐寄存器还原 SPG290 总线、外设与定时行为，让真实 BIOS 与游戏镜像自己跑起来。</p>
+          <p data-i18n="about-p2">HyperScanEmu 保留 SPG290 总线、外设与定时的低级仿真，并以原生 HLE 服务提供游戏运行所需的固件功能。</p>
           <div class="about-flow">
-            <div class="flow-item">
-              <div class="flow-icon">💾</div>
-              <span data-i18n="flow-firmware">合法固件 Dump</span>
-            </div>
-            <div class="flow-arrow">→</div>
             <div class="flow-item">
               <div class="flow-icon">💿</div>
               <span data-i18n="flow-media">BIN / CUE / ZIP</span>
@@ -169,7 +164,7 @@
         <div class="play-cta-body">
           <span class="play-cta-badge" data-i18n="play-badge">无需安装 · 浏览器直接运行</span>
           <h2 data-i18n="play-title">在线试玩 HyperScan 游戏</h2>
-          <p data-i18n="play-desc">选择本机的固件 ZIP 与光盘镜像（.bin，或含 CUE/BIN 的 ZIP），即可在浏览器中运行 HyperScan 游戏，支持键盘和手机触屏。</p>
+          <p data-i18n="play-desc">选择本机的光盘镜像（.bin，或含 CUE/BIN 的 ZIP），即可在浏览器中运行 HyperScan 游戏，支持键盘和手机触屏。</p>
           <a href="play.html" class="btn btn-primary">
             <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4 2.5v11a.5.5 0 00.77.42l8.5-5.5a.5.5 0 000-.84l-8.5-5.5A.5.5 0 004 2.5z"/></svg>
             <span data-i18n="play-cta">开始试玩</span>
@@ -196,8 +191,8 @@
           <div class="feature-icon">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
           </div>
-          <h3 data-i18n="feat-fw-title">真实固件启动</h3>
-          <p data-i18n="feat-fw-desc">32 KiB 内部 ROM + 1 MiB HyperScan BIOS。冷启动走外部 BIOS 窗口，参考运行可完成 1500 万条指令且无未知 MMIO 中止。</p>
+          <h3 data-i18n="feat-fw-title">无 BIOS 启动</h3>
+          <p data-i18n="feat-fw-desc">原生 HLE 服务负责启动游戏，并提供光盘、手柄、音频中断和 RFID 等功能。</p>
         </div>
         <div class="feature-card fade-in-up">
           <div class="feature-icon">
@@ -239,7 +234,7 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1"/></svg>
           </div>
           <h3 data-i18n="feat-libretro-title">libretro 核心</h3>
-          <p data-i18n="feat-libretro-desc">完整 RetroArch 集成，固件从 frontend system 目录加载。Windows / macOS / Linux / Android / iOS / webOS 多平台目标。</p>
+          <p data-i18n="feat-libretro-desc">在 RetroArch 中直接启动光盘镜像，支持 RFID 存档。</p>
         </div>
       </div>
     </div>
@@ -357,7 +352,7 @@
   <section id="quickstart" class="section section-dark">
     <div class="container">
       <h2 class="section-title fade-in-up" data-i18n="qs-title">快速开始</h2>
-      <p class="section-subtitle fade-in-up" data-i18n="qs-subtitle">需要自备合法固件与游戏镜像 · 仓库从不分发受版权保护的数据</p>
+      <p class="section-subtitle fade-in-up" data-i18n="qs-subtitle">使用你合法持有的游戏镜像</p>
       <div class="quickstart-grid">
         <div class="quickstart-card fade-in-up">
           <div class="qs-header">
@@ -375,15 +370,15 @@
             <div class="qs-step">
               <span class="qs-num">2</span>
               <div>
-                <p data-i18n="qs-standalone-2">准备固件与镜像</p>
-                <code>system/hyperscanemu/{spg290.bin, hyperscan.bin} · game.cue</code>
+                <p data-i18n="qs-standalone-2">准备光盘镜像</p>
+                <code>game.bin / game.cue / game.zip</code>
               </div>
             </div>
             <div class="qs-step">
               <span class="qs-num">3</span>
               <div>
                 <p data-i18n="qs-standalone-3">启动游戏</p>
-                <code>hyperscan-emu game.cue --system-dir system</code>
+                <code>hyperscan-emu game.cue</code>
               </div>
             </div>
           </div>
@@ -404,8 +399,8 @@
             <div class="qs-step">
               <span class="qs-num">2</span>
               <div>
-                <p data-i18n="qs-retro-2">放置固件到 system 目录</p>
-                <code>system/hyperscanemu/spg290.bin · hyperscan.bin</code>
+                <p data-i18n="qs-retro-2">准备光盘镜像</p>
+                <code>game.bin / game.cue / game.zip</code>
               </div>
             </div>
             <div class="qs-step">

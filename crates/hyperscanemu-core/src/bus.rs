@@ -440,6 +440,10 @@ impl Bus {
         self.devices.insert_card(card)
     }
 
+    pub(crate) fn card(&self) -> Option<&CardImage> {
+        self.devices.card()
+    }
+
     pub fn eject_card(&mut self) -> Option<CardImage> {
         self.devices.eject_card()
     }
@@ -642,6 +646,10 @@ impl Bus {
             self.devices.rebuild_events();
             self.events_dirty = false;
         }
+    }
+
+    pub(crate) fn elapsed_cycles(&self) -> u64 {
+        self.devices.scheduler_now()
     }
 
     pub(crate) fn frame_sequence(&self) -> u64 {

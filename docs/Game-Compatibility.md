@@ -31,13 +31,19 @@ changed the selected menu option in Ben 10 and IWL after restoring
 the same save state used for the no-input run. Confirm opened the
 controls page in IWL.
 
-In later tests with synthetic RFID character cards, IWL USE2 loaded a
-Single Game bout with both wrestlers visible and the match timer and score
-changing. X-Men USE2 accepted its character card and started a Quickfight
-bout with both fighters visible at 640×480.
+Scripted controls were also tested with one disc revision per title.
+The RFID tests used synthetic character card images.
 
-Complete gameplay, audio accuracy, and RFID save/load flows still need
-qualification before HLE can replace firmware boot.
+| Title | Revision | Verified gameplay milestone |
+|---|---|---|
+| Ben 10 | USE2 | Episode Mode, first mission Robot Attack, movement and attacks after loading |
+| Interstellar Wrestling League | USE2 | Single Game card scan and arena selection, active bout with changing score and timer |
+| Marvel Heroes | USE2 | Single-player card scan, first stage and combat; card data written and read on reinsertion |
+| Spider-Man | USA | New game, movement and web swinging to the Pizza Delivery prompt |
+| X-Men | USE2 | Quickfight card scan and active combat at 640×480 |
+
+These runs produced nonzero stereo PCM. Whole-game completion and audio
+fidelity against original hardware have yet to be measured.
 
 ## Firmware (LLE) boot
 
@@ -125,7 +131,7 @@ Example reference commands:
 
 ```text
 hyperscanemu --system-dir <DIR> --trace 15000000
-hyperscanemu <media> --system-dir <DIR> --headless --frames 300 --output frame.ppm
+hyperscanemu <media> --lle-boot --system-dir <DIR> --headless --frames 300 --output frame.ppm
 ```
 
 Headless runs print UART, final PC, PPU/TVE controls, layer state, CD command

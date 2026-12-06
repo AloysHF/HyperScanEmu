@@ -124,17 +124,6 @@ pub fn load(system_dir: &Path) -> Result<Firmware, FirmwareLoadError> {
     Ok(Firmware::from_parts(&internal, &bios)?)
 }
 
-/// Load firmware for automatic boot selection. Only a completely absent set
-/// selects HLE; incomplete, unreadable and invalid sets report an error.
-pub fn load_optional(system_dir: &Path) -> Result<Option<Firmware>, FirmwareLoadError> {
-    match load(system_dir) {
-        Ok(firmware) => Ok(Some(firmware)),
-        Err(FirmwareLoadError::DirectoryNotFound(_)) => Ok(None),
-        Err(FirmwareLoadError::MissingFiles { names, .. }) if names.len() == 2 => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
 fn read(path: &Path) -> Result<Vec<u8>, FirmwareLoadError> {
     let io_error = |source| FirmwareLoadError::Io {
         path: path.to_path_buf(),
@@ -344,20 +333,18 @@ mod tests {
     }
 
     #[test]
-    fn optional_firmware_falls_back_only_if_both_files_are_absent() {
+    fn reports_partial_invalid_and_non_file_firmware_sets() {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join(FIRMWARE_DIR);
-        assert!(load_optional(root.path()).unwrap().is_none());
         std::fs::create_dir(&directory).unwrap();
-        assert!(load_optional(root.path()).unwrap().is_none());
         std::fs::write(directory.join(INTERNAL_ROM_NAME), [0]).unwrap();
         assert!(matches!(
-            load_optional(root.path()),
+            load(root.path()),
             Err(FirmwareLoadError::MissingFiles { names, .. }) if names == [BIOS_ROM_NAME]
         ));
         std::fs::write(directory.join(BIOS_ROM_NAME), [0]).unwrap();
         assert!(matches!(
-            load_optional(root.path()),
+            load(root.path()),
             Err(FirmwareLoadError::Invalid(
                 EmulatorError::InvalidFirmwareSize { .. }
             ))
@@ -366,7 +353,7 @@ mod tests {
         std::fs::remove_file(directory.join(INTERNAL_ROM_NAME)).unwrap();
         std::fs::create_dir(directory.join(INTERNAL_ROM_NAME)).unwrap();
         assert!(matches!(
-            load_optional(root.path()),
+            load(root.path()),
             Err(FirmwareLoadError::Io { path, .. }) if path == directory.join(INTERNAL_ROM_NAME)
         ));
     }

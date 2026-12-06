@@ -186,17 +186,15 @@ data/
   EJS_player = "#game";
   EJS_core = "hyperscanemu";
   EJS_gameUrl = "games/your-game.cue";
-  EJS_biosUrl = "games/hyperscan-firmware.zip";
   EJS_pathtodata = "data/";
 </script>
 <script src="data/loader.js"></script>
 ```
 
-The core accepts BIN/CUE disc images (optionally inside a ZIP) and requires
-legally dumped firmware. Package `hyperscanemu/spg290.bin` and
-`hyperscanemu/hyperscan.bin` in a ZIP and point `EJS_biosUrl` at it;
-EmulatorJS extracts the archive into the wasm filesystem root, where the core
-reads `/hyperscanemu/`.
+The core accepts BIN/CUE disc images (optionally inside a ZIP) and boots
+them through HLE. Import a 120-byte RFID image through the save-file
+controls for games that use character cards.
+
 EOF
 
 ZIP="$OUT_DIR/../hyperscan-emu-emulatorjs.zip"

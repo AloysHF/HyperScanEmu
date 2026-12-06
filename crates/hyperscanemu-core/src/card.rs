@@ -66,6 +66,10 @@ impl CardDevice {
         self.image.is_some()
     }
 
+    pub(crate) fn image(&self) -> Option<&CardImage> {
+        self.image.as_ref()
+    }
+
     pub(crate) fn insert(&mut self, image: CardImage) -> Option<CardImage> {
         let previous = self.image.replace(image);
         self.reset();

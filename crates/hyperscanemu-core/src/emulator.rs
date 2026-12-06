@@ -161,6 +161,11 @@ impl Emulator {
         self.bus.insert_card(card)
     }
 
+    /// Read the inserted RFID image without changing the reader state.
+    pub fn card(&self) -> Option<&CardImage> {
+        self.bus.card()
+    }
+
     pub fn eject_card(&mut self) -> Option<CardImage> {
         self.bus.eject_card()
     }
@@ -222,6 +227,10 @@ impl Emulator {
     }
 
     pub fn step(&mut self) -> Result<StepOutcome, EmulatorError> {
+        self.step_until(u64::MAX)
+    }
+
+    fn step_until(&mut self, cycle_limit: u64) -> Result<StepOutcome, EmulatorError> {
         let frame = self.bus.frame_sequence();
         self.trace_step();
         self.bus
@@ -237,13 +246,15 @@ impl Emulator {
             self.cpu.step(&mut self.bus)?
         };
         if !matches!(outcome, StepOutcome::Exception { width: 0, .. }) {
-            self.bus.tick(cycles_per_instruction())?;
+            let elapsed = self.bus.elapsed_cycles();
+            self.bus
+                .tick(cycles_per_instruction().min(cycle_limit - elapsed))?;
         }
         if let Some(disc) = &self.disc {
             self.bus.service_cd(disc)?;
         }
         self.deliver_interrupts()?;
-        self.fast_forward_idle(frame)?;
+        self.fast_forward_idle(frame, cycle_limit)?;
         Ok(outcome)
     }
 
@@ -361,7 +372,7 @@ impl Emulator {
         Ok(())
     }
 
-    fn fast_forward_idle(&mut self, frame: u64) -> Result<(), EmulatorError> {
+    fn fast_forward_idle(&mut self, frame: u64, cycle_limit: u64) -> Result<(), EmulatorError> {
         // Idle-loop fast-forward: a spin parked at one PC that only reads
         // devices makes no progress until the next peripheral event, so
         // advancing the bus by that wait is equivalent to stepping every
@@ -376,9 +387,10 @@ impl Emulator {
         }
         if self.idle_steps >= IDLE_FAST_FORWARD_STEPS {
             self.idle_steps = 0;
-            if self.bus.frame_sequence() == frame && !self.cpu.interrupt_ready() {
+            let remaining = cycle_limit - self.bus.elapsed_cycles();
+            if remaining != 0 && self.bus.frame_sequence() == frame && !self.cpu.interrupt_ready() {
                 if let Some(cycles) = self.bus.cycles_until_next_event() {
-                    self.bus.tick(cycles)?;
+                    self.bus.tick(cycles.min(remaining))?;
                     if let Some(disc) = &self.disc {
                         self.bus.service_cd(disc)?;
                     }
@@ -412,8 +424,28 @@ impl Emulator {
         while self.bus.frame_sequence() == frame {
             self.step()?;
         }
-        let (width, height) = self.bus.render_frame(&mut self.framebuffer)?;
+        self.update_video()?;
         self.bus.drain_audio_samples(&mut self.audio_samples);
+        Ok(())
+    }
+
+    /// Advance one 60 Hz frontend tick and deliver 1/60 second of PCM.
+    /// Keep displaying the latest completed hardware frame between refreshes.
+    pub fn run_frontend_frame(&mut self) -> Result<(), EmulatorError> {
+        let deadline = self.bus.elapsed_cycles() + crate::CPU_CLOCK_HZ / 60;
+        while self.bus.elapsed_cycles() < deadline {
+            let frame = self.bus.frame_sequence();
+            self.step_until(deadline)?;
+            if self.bus.frame_sequence() != frame {
+                self.update_video()?;
+            }
+        }
+        self.bus.drain_audio_samples(&mut self.audio_samples);
+        Ok(())
+    }
+
+    fn update_video(&mut self) -> Result<(), EmulatorError> {
+        let (width, height) = self.bus.render_frame(&mut self.framebuffer)?;
         self.display_width = width;
         self.display_height = height;
         self.frame_index = self.frame_index.wrapping_add(1);
@@ -1094,6 +1126,22 @@ mod tests {
                 "the state buffer is truncated"
             ))
         );
+    }
+
+    #[test]
+    fn frontend_audio_uses_a_fixed_time_base_during_interlaced_video() {
+        let mut emulator = Emulator::new(test_firmware());
+        emulator.bus.write_u32(0x0820_0000, 1).unwrap();
+
+        emulator.run_frontend_frame().unwrap();
+        assert_eq!(emulator.audio_samples().len(), 735 * 2);
+        assert_eq!(emulator.frame_index(), 0);
+
+        for _ in 0..4 {
+            emulator.run_frontend_frame().unwrap();
+            assert_eq!(emulator.audio_samples().len(), 735 * 2);
+        }
+        assert!(emulator.frame_index() > 0);
     }
 
     #[test]

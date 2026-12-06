@@ -13,7 +13,6 @@ mod input;
 mod standalone;
 
 use cli::{Cli, PlayOptions};
-use standalone::load_firmware;
 
 fn main() -> Result<()> {
     let args = Cli::parse();
@@ -45,7 +44,7 @@ fn main() -> Result<()> {
         run_headless(
             &args.system_dir,
             media,
-            args.hle_boot,
+            args.lle_boot,
             args.card.as_deref(),
             frames,
             args.output.as_deref(),
@@ -57,7 +56,7 @@ fn main() -> Result<()> {
     let options = PlayOptions {
         system_dir: args.system_dir.clone(),
         media: media.to_path_buf(),
-        hle_boot: args.hle_boot,
+        lle_boot: args.lle_boot,
         card: args.card.clone(),
         scale: args.scale,
         fullscreen: args.fullscreen,
@@ -97,17 +96,14 @@ fn inspect_disc(media: &Path) -> Result<()> {
 fn run_headless(
     system_dir: &Path,
     media: &Path,
-    force_hle: bool,
+    lle_boot: bool,
     card: Option<&Path>,
     frames: u64,
     output: Option<&Path>,
     screenshot: Option<&Path>,
 ) -> Result<()> {
     let disc = load_disc(media)?;
-    let mut emulator = match load_firmware(system_dir, force_hle)? {
-        Some(firmware) => Emulator::new(firmware),
-        None => Emulator::new_hle(),
-    };
+    let mut emulator = standalone::new_emulator(system_dir, lle_boot)?;
     emulator.attach_disc(disc);
     insert_card(&mut emulator, card)?;
     if emulator.boot_mode() == hyperscanemu_core::BootMode::Hle {

@@ -536,6 +536,10 @@ impl Spg290Devices {
         self.card.insert(card)
     }
 
+    pub(crate) fn card(&self) -> Option<&CardImage> {
+        self.card.image()
+    }
+
     pub fn eject_card(&mut self) -> Option<CardImage> {
         self.card.eject()
     }

@@ -24,13 +24,7 @@ Update later with **Online Updater → Update Installed Cores**.
    RetroArch's `cores/` directory (often
    `/storage/emulated/0/RetroArch/cores/`).
 3. Copy `hyperscanemu_libretro.info` into RetroArch's `info/` directory.
-4. Place firmware in the **system** directory (see
-   [RetroArch Core](RetroArch-Core.md)):
-   ```text
-   <system>/hyperscanemu/spg290.bin       32768 bytes
-   <system>/hyperscanemu/hyperscan.bin  1048576 bytes
-   ```
-5. Load the core, then **Load Content** with a BIN, single-track CUE, or ZIP
+4. Load the core, then **Load Content** with a BIN, single-track CUE, or ZIP
    disc package.
 
 ## Build the Android core locally
@@ -57,24 +51,18 @@ The same core ships inside [RetroDroid](https://github.com/AloysHF/RetroDroid),
 the all-in-one Android app for this emulator family. RetroDroid loads
 `libhyperscanemu.so` directly (no RetroArch required) and reads the neighbouring
 `android.json` for the system profile: display names, content extensions,
-virtual-controller preset, firmware requirements and orientation.
+virtual-controller preset and orientation.
 
 Rules the core follows for any Android host:
 
-- Firmware (`hyperscanemu/spg290.bin`, `hyperscanemu/hyperscan.bin`) is read
-  from the directory answered by `RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY`; the
-  content path itself may be a disposable copy in the app cache. RetroDroid
-  answers that call with one shared private system root and copies the files
-  from the user-visible `BIOS/hyperscan/` folder into
-  `<root>/hyperscanemu/`, so the same relative layout serves every frontend.
+- The core boots through HLE from the selected disc package.
 - Load failures are reported with `RETRO_ENVIRONMENT_SET_MESSAGE` and the log,
   never as a silent `false`.
 - Panics are caught at the C ABI boundary, so a bad frame cannot kill the host.
-- Save states use the version 2 `HSEM` format. Version 1 LLE states remain
-  readable with matching content and firmware.
+- Save states use the version 2 `HSEM` format with HLE service state.
 - Cores are linked with 16 KB page alignment for Android 15 devices.
-- The core writes no save files of its own (there is no battery-backed storage
-  in this system); all state lives in save states.
+- The core exposes one 120-byte RFID image as save RAM. The frontend
+  handles file persistence.
 
 ## Notes
 
