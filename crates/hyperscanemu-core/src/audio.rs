@@ -132,6 +132,42 @@ impl SpuVoice {
         // expressed as a 16.16 increment per 44100 Hz output sample.
         self.step_q16 = (u64::from(self.phase) * 281_250 * 65_536) / (524_288 * 44_100);
     }
+    fn fetch_adpcm36(&mut self, reader: &mut dyn FnMut(u32) -> u16) -> bool {
+        // ADPCM36: a header word before every 8 data words, [3:0] shift,
+        // [9:4] a 6-bit signed first-order coefficient; nibbles low
+        // first, end code 0xffff.
+        if self.sample_shift == 0 && self.a36_remaining == 0 {
+            self.a36_header = self.cur_word;
+            self.a36_remaining = 8;
+            self.cur_waddr += 1;
+            self.cur_word = reader(self.cur_waddr * 2);
+        }
+        if self.sample_shift == 0 && self.cur_word == 0xffff {
+            return false;
+        }
+        let shift = (self.a36_header & 0xf) as u32;
+        let filter = ((self.a36_header >> 4) & 0x3f) as i32;
+        let coefficient = if filter & 0x20 != 0 {
+            filter - 0x40
+        } else {
+            filter
+        };
+        let nibble = (self.cur_word >> self.sample_shift) & 0x0f;
+        let sdata = (nibble << 12) as i16;
+        let shifted = sdata >> shift;
+        let predicted = ((i32::from(self.a36_prev) * coefficient + 32) >> 12) as i16;
+        let decoded = shifted.wrapping_add(predicted);
+        self.a36_prev = decoded;
+        self.last_sample = decoded;
+        self.sample_shift += 4;
+        if self.sample_shift >= 16 {
+            self.sample_shift = 0;
+            self.a36_remaining -= 1;
+            self.cur_waddr += 1;
+            self.cur_word = reader(self.cur_waddr * 2);
+        }
+        true
+    }
 }
 
 /// The 24 hardware voices with their shared enable/stop/status registers.
@@ -361,39 +397,7 @@ impl SpuVoices {
         let pcm16 = (voice.mode >> 14) & 1;
 
         if adpcm == 1 && voice.adpcm_sel & 0x8000 != 0 {
-            // ADPCM36: a header word before every 8 data words, [3:0] shift,
-            // [9:4] a 6-bit signed first-order coefficient; nibbles low
-            // first, end code 0xffff.
-            if voice.sample_shift == 0 && voice.a36_remaining == 0 {
-                voice.a36_header = voice.cur_word;
-                voice.a36_remaining = 8;
-                voice.cur_waddr += 1;
-                voice.cur_word = read_word(reader, voice.cur_waddr);
-            }
-            if voice.sample_shift == 0 && voice.cur_word == 0xffff {
-                return false;
-            }
-            let shift = (voice.a36_header & 0xf) as u32;
-            let filter = ((voice.a36_header >> 4) & 0x3f) as i32;
-            let coefficient = if filter & 0x20 != 0 {
-                filter - 0x40
-            } else {
-                filter
-            };
-            let nibble = (voice.cur_word >> voice.sample_shift) & 0x0f;
-            let sdata = (nibble << 12) as i16;
-            let shifted = sdata >> shift;
-            let predicted = ((i32::from(voice.a36_prev) * coefficient + 32) >> 12) as i16;
-            let decoded = shifted.wrapping_add(predicted);
-            voice.a36_prev = decoded;
-            voice.last_sample = decoded;
-            voice.sample_shift += 4;
-            if voice.sample_shift >= 16 {
-                voice.sample_shift = 0;
-                voice.a36_remaining -= 1;
-                voice.cur_waddr += 1;
-                voice.cur_word = read_word(reader, voice.cur_waddr);
-            }
+            return voice.fetch_adpcm36(reader);
         } else if adpcm == 1 {
             // 4-bit IMA ADPCM, four nibbles per word, low nibble first, end
             // code 0xffff.

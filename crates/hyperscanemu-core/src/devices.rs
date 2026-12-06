@@ -145,10 +145,11 @@ impl Spg290Devices {
             return Ok(value);
         }
         if (SPU_BASE..=SPU_END).contains(&address) && address & 3 == 0 {
-            if let Some(value) = self.spu_voices.read(address - SPU_BASE) {
-                return Ok(value);
-            }
-            return Ok(self.spu_registers[((address - SPU_BASE) / 4) as usize]);
+            let offset = address - SPU_BASE;
+            return Ok(self
+                .spu_voices
+                .read(offset)
+                .unwrap_or_else(|| self.spu_registers[(offset / 4) as usize]));
         }
         if let Some(value) = self.video.read(address) {
             return Ok(value);
