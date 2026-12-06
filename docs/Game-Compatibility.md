@@ -13,9 +13,9 @@ output from all eight tested disc revisions across five retail titles.
 |---|---|---:|---|
 | Ben 10 | USE1 and USE2 | 1800 | Cartoon Network startup logo |
 | Interstellar Wrestling League | USE1 and USE2 | 1800 / 1500 | Startup graphics |
-| Marvel Heroes | USE2 | 1800 | Game loading screen |
+| Marvel Heroes | USE2 | 1800 | HyperScan startup animation |
 | Spider-Man | USA | 1500 | HyperScan startup logo |
-| X-Men | USE and USE2 | 1800 / 1500 | Opening animation |
+| X-Men | USE and USE2 | 1800 / 2400 | Loading screen / main menu at 640×480 |
 
 The libretro core also ran IWL (USE2) for 300 frames with no system
 directory and successfully saved and restored its state.
@@ -25,9 +25,11 @@ scripted Start and Green button presses. Ben 10 and IWL displayed their
 main menus. Spider-Man displayed its loading screen, and Marvel Heroes
 and X-Men displayed opening graphics. All five produced nonzero
 44.1 kHz stereo PCM samples. Marvel Heroes and Spider-Man reached
-their main menus in 6500-frame runs. In libretro, directional input
+their main menus in 6500-frame runs. The video handoff fix restored
+the full X-Men menu at 640×480. In libretro, directional input
 changed the selected menu option in Ben 10 and IWL after restoring
-the same save state used for the no-input run.
+the same save state used for the no-input run. Confirm opened the
+controls page in IWL.
 
 Complete gameplay, audio accuracy, and RFID save/load flows still need
 qualification before HLE can replace firmware boot.
