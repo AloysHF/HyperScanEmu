@@ -1,5 +1,5 @@
 # Software Information
-display_name = "HyperScan (HyperScanEmu)"
+display_name = "Mattel - HyperScan (HyperScanEmu)"
 authors = "Aloys"
 supported_extensions = "bin|cue|zip"
 corename = "hyperscanemu"
@@ -14,7 +14,7 @@ systemname = "HyperScan"
 systemid = "hyperscan"
 
 # Libretro Features
-database = "HyperScan"
+database = "Mattel - HyperScan"
 supports_no_game = "false"
 firmware_count = 0
 savestate = "true"
