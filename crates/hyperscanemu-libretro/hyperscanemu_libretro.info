@@ -14,7 +14,7 @@ systemname = "HyperScan"
 systemid = "hyperscan"
 
 # Libretro Features
-database = "Mattel- HyperScan"
+database = "Mattel - HyperScan"
 supports_no_game = "false"
 firmware_count = 0
 savestate = "true"

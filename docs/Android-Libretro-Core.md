@@ -9,7 +9,7 @@ based frontends.
 
 1. Open RetroArch
 2. **Main Menu → Online Updater → Core Downloader**
-3. Select **HyperScan (HyperScanEmu)**
+3. Select **Mattel - HyperScan (HyperScanEmu)**
 4. Load the core from **Main Menu → Load Core**
 
 Update later with **Online Updater → Update Installed Cores**.
