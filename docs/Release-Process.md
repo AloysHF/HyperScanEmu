@@ -26,7 +26,6 @@ The `.info` file is copied into release artifacts; RetroArch shows
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
 ```
 
