@@ -6,7 +6,7 @@ CI job links the core into RetroArch itself and packages the result as a VPK.
 
 | Console | Artifact | Shape |
 |---------|----------|-------|
-| PS Vita | `hyperscanemu_libretro.vpk` | RetroArch with HyperScanEmu linked in (TITLE_ID `RETROARCH`) |
+| PS Vita | `hyperscanemu_libretro.vpk` | RetroArch with HyperScanEmu linked in (TITLE_ID `HYPR00001`) |
 
 The nightly and release workflows ship it as
 `hyperscan-emu-vita-libretro.tar.gz` next to `hyperscanemu_libretro.info`.
@@ -24,9 +24,9 @@ gives the C cores, for the buildbot's own packaging pipeline.
    directly in the Vita3K emulator.
 3. Start RetroArch from the LiveArea bubble and load content as usual.
 
-The VPK's TITLE_ID is `RETROARCH`. Installing another core built the same way
-would replace it; a single multi-core VPK (salamander launcher) is future
-work, not what these builds produce today.
+The VPK's TITLE_ID is `HYPR00001`, so it can be installed alongside the other
+emulator VPKs without replacing them. A single multi-core VPK (salamander
+launcher) is future work, not what these builds produce today.
 
 ## How the build works
 
@@ -95,6 +95,6 @@ git clone https://github.com/libretro/RetroArch.git retroarch
 git -C retroarch checkout 1adb70d965ac23160e1c51bed0d48a52047d439c
 cp target/armv7-sony-vita-newlibeabihf/release/libhyperscanemu.a \
   retroarch/libretro_vita.a
-make -C retroarch -f Makefile.vita HAVE_VITAGLES=1 -j"$(nproc)"
+make -C retroarch -f Makefile.vita HAVE_VITAGLES=1 VITA_TITLE_ID=HYPR00001 VITA_TITLE_NAME="HyperScanEmu RetroArch" -j"$(nproc)"
 # -> retroarch/retroarch_vita.vpk
 ```
