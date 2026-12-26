@@ -33,7 +33,7 @@ pub use devices::{
     Spg290Devices, CD_INTERRUPT_SOURCE, CPU_CLOCK_HZ, I2C_INTERRUPT_SOURCE, PERIPHERAL_CLOCK_HZ,
     PPU_INTERRUPT_SOURCE, SPU_INTERRUPT_SOURCE, TIMER_INTERRUPT_SOURCE,
 };
-pub use disc::{DiscImage, RAW_SECTOR_SIZE, USER_DATA_SIZE};
+pub use disc::{DiscImage, DiscStorage, RAW_SECTOR_SIZE, USER_DATA_SIZE};
 pub use emulator::{
     BootMode, Emulator, ExecutionReport, DISPLAY_HEIGHT, DISPLAY_WIDTH, EMULATION_STRATEGY,
 };
