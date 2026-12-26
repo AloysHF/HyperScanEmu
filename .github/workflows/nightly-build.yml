@@ -776,10 +776,10 @@ jobs:
           # Generate the per-core game library configuration header used by
           # the fork's PS Vita static-core setup.
           cat > retroarch/psv_core_setup.h <<'EOF'
-          #define PSV_CORE_GAME_DIR "ux0:/data/hyperscan"
+          #define PSV_CORE_GAME_DIR "ux0:/retrovita/roms/hyperscanemu"
           #define PSV_CORE_GAME_EXTENSIONS "bin|cue|zip"
           #define PSV_CORE_NAME "HyperScanEmu"
-          #define PSV_CORE_PLAYLIST_FILE "hyperscan.lpl"
+          #define PSV_CORE_PLAYLIST_FILE "hyperscanemu.lpl"
           EOF
           cp res/logo_psv.png retroarch/pkg/vita/assets/ICON0.PNG
           make -C retroarch -f Makefile.vita HAVE_VITAGLES=1 VITA_TITLE_ID=HYPR00001 VITA_TITLE_NAME="HyperScanEmu RetroArch" -j"$(nproc)"
