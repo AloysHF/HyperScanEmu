@@ -134,12 +134,29 @@ pub fn load_disc(path: impl AsRef<Path>) -> Result<DiscImage, MediaError> {
 
 fn load_raw(path: &Path) -> Result<DiscImage, MediaError> {
     let metadata = fs::metadata(path)?;
-    if metadata.len() > MAX_DISC_SIZE {
+    let size = metadata.len();
+    if size > MAX_DISC_SIZE {
         return Err(MediaError::Core(EmulatorError::InvalidDisc(
             "image exceeds the size limit",
         )));
     }
-    Ok(DiscImage::from_mode1_2352(fs::read(path)?)?)
+    let len = usize::try_from(size).map_err(|_| {
+        MediaError::Core(EmulatorError::InvalidDisc(
+            "image is too large for this host",
+        ))
+    })?;
+    // Allocate the exact image size once. fs::read plus the old boxed-slice
+    // conversion could hold two copies at once, which made large images thrash
+    // or stall on memory-constrained consoles.
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(len).map_err(|_| {
+        MediaError::Core(EmulatorError::InvalidDisc(
+            "not enough memory for the disc image",
+        ))
+    })?;
+    raw.resize(len, 0);
+    fs::File::open(path)?.read_exact(&mut raw)?;
+    Ok(DiscImage::from_mode1_2352(raw)?)
 }
 
 fn load_cue(path: &Path) -> Result<DiscImage, MediaError> {

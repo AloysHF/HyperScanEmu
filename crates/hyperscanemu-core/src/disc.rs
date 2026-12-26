@@ -11,7 +11,7 @@ const SYNC_PATTERN: [u8; 12] = [
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscImage {
-    raw_sectors: Box<[u8]>,
+    raw_sectors: Vec<u8>,
     sector_count: u32,
     fingerprint: u64,
 }
@@ -45,7 +45,7 @@ impl DiscImage {
         let sector_count = (raw_sectors.len() / RAW_SECTOR_SIZE) as u32;
         let fingerprint = fingerprint_bytes(&raw_sectors);
         Ok(Self {
-            raw_sectors: raw_sectors.into_boxed_slice(),
+            raw_sectors,
             sector_count,
             fingerprint,
         })
