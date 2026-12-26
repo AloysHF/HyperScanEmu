@@ -1,10 +1,11 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use hyperscanemu_core::{DiscImage, EmulatorError};
+use hyperscanemu_core::{DiscImage, DiscStorage, EmulatorError, RAW_SECTOR_SIZE};
 use zip::ZipArchive;
 
 const MAX_DISC_SIZE: u64 = 900 * 1024 * 1024;
@@ -132,14 +133,98 @@ pub fn load_disc(path: impl AsRef<Path>) -> Result<DiscImage, MediaError> {
     }
 }
 
-fn load_raw(path: &Path) -> Result<DiscImage, MediaError> {
-    let metadata = fs::metadata(path)?;
-    if metadata.len() > MAX_DISC_SIZE {
-        return Err(MediaError::Core(EmulatorError::InvalidDisc(
-            "image exceeds the size limit",
-        )));
+const CACHE_SECTORS: u32 = 64;
+
+#[derive(Debug)]
+struct FileCache {
+    file: fs::File,
+    cache_start: u32,
+    cache_sectors: u32,
+    cache: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct FileStorage {
+    cache: Mutex<FileCache>,
+    sector_count: u32,
+}
+
+impl FileStorage {
+    fn open(path: &Path, size: u64) -> Result<Self, MediaError> {
+        if size > MAX_DISC_SIZE {
+            return Err(MediaError::Core(EmulatorError::InvalidDisc(
+                "image exceeds the size limit",
+            )));
+        }
+        if !size.is_multiple_of(RAW_SECTOR_SIZE as u64) {
+            return Err(MediaError::Core(EmulatorError::InvalidDisc(
+                "image size is not a multiple of 2352 bytes",
+            )));
+        }
+        let sectors = size / RAW_SECTOR_SIZE as u64;
+        let sector_count = u32::try_from(sectors).map_err(|_| {
+            MediaError::Core(EmulatorError::InvalidDisc(
+                "image is too large for this host",
+            ))
+        })?;
+        Ok(Self {
+            cache: Mutex::new(FileCache {
+                file: fs::File::open(path)?,
+                cache_start: u32::MAX,
+                cache_sectors: 0,
+                cache: Vec::new(),
+            }),
+            sector_count,
+        })
     }
-    Ok(DiscImage::from_mode1_2352(fs::read(path)?)?)
+}
+
+impl DiscStorage for FileStorage {
+    fn sector_count(&self) -> u32 {
+        self.sector_count
+    }
+
+    fn read_raw_sector(&self, lba: u32) -> Result<Vec<u8>, EmulatorError> {
+        if lba >= self.sector_count {
+            return Err(EmulatorError::DiscSectorOutOfRange {
+                lba,
+                sector_count: self.sector_count,
+            });
+        }
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| EmulatorError::InvalidDisc("disc image cache lock is poisoned"))?;
+        let cached = cache.cache_sectors > 0
+            && lba >= cache.cache_start
+            && lba - cache.cache_start < cache.cache_sectors;
+        if !cached {
+            cache.cache_start = lba;
+            cache.cache_sectors = (self.sector_count - lba).min(CACHE_SECTORS);
+            let bytes = cache.cache_sectors as usize * RAW_SECTOR_SIZE;
+            cache.cache.resize(bytes, 0);
+            let FileCache {
+                file,
+                cache_start: _,
+                cache_sectors: _,
+                cache: buffer,
+            } = &mut *cache;
+            file.seek(SeekFrom::Start(u64::from(lba) * RAW_SECTOR_SIZE as u64))
+                .map_err(|_| EmulatorError::InvalidDisc("failed to seek the disc image"))?;
+            file.read_exact(buffer)
+                .map_err(|_| EmulatorError::InvalidDisc("failed to read the disc image"))?;
+        }
+        let offset = (lba - cache.cache_start) as usize * RAW_SECTOR_SIZE;
+        Ok(cache.cache[offset..offset + RAW_SECTOR_SIZE].to_vec())
+    }
+}
+
+fn load_raw(path: &Path) -> Result<DiscImage, MediaError> {
+    // Read sectors through a small window instead of holding the whole image
+    // in RAM. Large images exceed the memory budget of console frontends.
+    let metadata = fs::metadata(path)?;
+    let storage = FileStorage::open(path, metadata.len())?;
+    Ok(DiscImage::from_storage(Arc::new(storage))?)
 }
 
 fn load_cue(path: &Path) -> Result<DiscImage, MediaError> {

@@ -1,4 +1,5 @@
 use crate::EmulatorError;
+use std::sync::Arc;
 
 pub const RAW_SECTOR_SIZE: usize = 2352;
 pub const USER_DATA_SIZE: usize = 2048;
@@ -9,12 +10,49 @@ const SYNC_PATTERN: [u8; 12] = [
     0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x100_0000_01b3;
+
+/// Raw sector access for a MODE1/2352 disc image.
+pub trait DiscStorage: std::fmt::Debug + Send + Sync {
+    fn sector_count(&self) -> u32;
+    fn read_raw_sector(&self, lba: u32) -> Result<Vec<u8>, EmulatorError>;
+}
+
+#[derive(Debug)]
+struct MemoryStorage {
+    data: Vec<u8>,
+}
+
+impl DiscStorage for MemoryStorage {
+    fn sector_count(&self) -> u32 {
+        (self.data.len() / RAW_SECTOR_SIZE) as u32
+    }
+
+    fn read_raw_sector(&self, lba: u32) -> Result<Vec<u8>, EmulatorError> {
+        let sector_count = self.sector_count();
+        if lba >= sector_count {
+            return Err(EmulatorError::DiscSectorOutOfRange { lba, sector_count });
+        }
+        let start = lba as usize * RAW_SECTOR_SIZE;
+        Ok(self.data[start..start + RAW_SECTOR_SIZE].to_vec())
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct DiscImage {
-    raw_sectors: Box<[u8]>,
+    storage: Arc<dyn DiscStorage>,
     sector_count: u32,
     fingerprint: u64,
 }
+
+impl PartialEq for DiscImage {
+    fn eq(&self, other: &Self) -> bool {
+        self.sector_count == other.sector_count && self.fingerprint == other.fingerprint
+    }
+}
+
+impl Eq for DiscImage {}
 
 impl DiscImage {
     pub fn from_mode1_2352(raw_sectors: Vec<u8>) -> Result<Self, EmulatorError> {
@@ -45,9 +83,46 @@ impl DiscImage {
         let sector_count = (raw_sectors.len() / RAW_SECTOR_SIZE) as u32;
         let fingerprint = fingerprint_bytes(&raw_sectors);
         Ok(Self {
-            raw_sectors: raw_sectors.into_boxed_slice(),
+            storage: Arc::new(MemoryStorage { data: raw_sectors }),
             sector_count,
             fingerprint,
+        })
+    }
+
+    /// Build a disc from a storage backend that reads sectors on demand.
+    pub fn from_storage(storage: Arc<dyn DiscStorage>) -> Result<Self, EmulatorError> {
+        let sector_count = storage.sector_count();
+        let byte_len = sector_count as usize * RAW_SECTOR_SIZE;
+        if byte_len > MAX_DISC_SIZE {
+            return Err(EmulatorError::InvalidDisc("image exceeds the size limit"));
+        }
+        if byte_len < MIN_DESCRIPTOR_SECTORS * RAW_SECTOR_SIZE {
+            return Err(EmulatorError::InvalidDisc(
+                "image is too small to contain volume descriptors",
+            ));
+        }
+        let mut head = Vec::with_capacity(32 * RAW_SECTOR_SIZE);
+        let mut hash = FNV_OFFSET_BASIS;
+        for lba in 0..sector_count {
+            let raw = storage.read_raw_sector(lba)?;
+            if raw.len() != RAW_SECTOR_SIZE {
+                return Err(EmulatorError::InvalidDisc(
+                    "disc sector does not contain 2352 bytes",
+                ));
+            }
+            validate_sector(lba, &raw)?;
+            if lba < 32 {
+                head.extend_from_slice(&raw);
+            }
+            for &byte in &raw {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+            }
+        }
+        validate_volume_descriptors(&head)?;
+        Ok(Self {
+            storage,
+            sector_count,
+            fingerprint: hash,
         })
     }
 
@@ -59,21 +134,25 @@ impl DiscImage {
         self.fingerprint
     }
 
-    pub fn read_sector(&self, lba: u32) -> Result<&[u8], EmulatorError> {
+    pub fn read_sector(&self, lba: u32) -> Result<Vec<u8>, EmulatorError> {
         let raw = self.read_raw_sector(lba)?;
-        Ok(&raw[USER_DATA_OFFSET..USER_DATA_OFFSET + USER_DATA_SIZE])
+        Ok(raw[USER_DATA_OFFSET..USER_DATA_OFFSET + USER_DATA_SIZE].to_vec())
     }
 
-    pub fn read_raw_sector(&self, lba: u32) -> Result<&[u8], EmulatorError> {
+    pub fn read_raw_sector(&self, lba: u32) -> Result<Vec<u8>, EmulatorError> {
         if lba >= self.sector_count {
             return Err(EmulatorError::DiscSectorOutOfRange {
                 lba,
                 sector_count: self.sector_count,
             });
         }
-
-        let start = lba as usize * RAW_SECTOR_SIZE;
-        Ok(&self.raw_sectors[start..start + RAW_SECTOR_SIZE])
+        let raw = self.storage.read_raw_sector(lba)?;
+        if raw.len() != RAW_SECTOR_SIZE {
+            return Err(EmulatorError::InvalidDisc(
+                "disc sector does not contain 2352 bytes",
+            ));
+        }
+        Ok(raw)
     }
 }
 
@@ -148,10 +227,8 @@ fn to_bcd(value: u32) -> u8 {
 }
 
 fn fingerprint_bytes(bytes: &[u8]) -> u64 {
-    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x100_0000_01b3;
-    bytes.iter().fold(OFFSET_BASIS, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(PRIME)
+    bytes.iter().fold(FNV_OFFSET_BASIS, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(FNV_PRIME)
     })
 }
 

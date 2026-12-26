@@ -599,9 +599,9 @@ impl Bus {
             // Reads past the program area land in the lead-out track,
             // whose sectors are zero-filled; the image itself ends there.
             static ZERO_SECTOR: [u8; 2352] = [0; 2352];
-            let sector: &[u8] = match disc.read_raw_sector(request.lba) {
+            let sector: Vec<u8> = match disc.read_raw_sector(request.lba) {
                 Ok(sector) => sector,
-                Err(EmulatorError::DiscSectorOutOfRange { .. }) => &ZERO_SECTOR,
+                Err(EmulatorError::DiscSectorOutOfRange { .. }) => ZERO_SECTOR.to_vec(),
                 Err(error) => return Err(error),
             };
             if self.bios_trace.is_enabled() && request.buffer_pointer < crate::GAME_ENTRY_PHYSICAL {

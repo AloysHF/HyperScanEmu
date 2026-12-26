@@ -36,7 +36,7 @@ struct DirectoryRecord {
 /// version suffix (`HYPER.EXE;1` matches `hyper.exe`).
 pub fn find_file(disc: &DiscImage, path: &str) -> Result<DiscFile, EmulatorError> {
     let primary = disc.read_sector(PRIMARY_VOLUME_DESCRIPTOR_LBA)?;
-    let primary: &[u8; USER_DATA_SIZE] = primary
+    let primary: [u8; USER_DATA_SIZE] = primary
         .try_into()
         .map_err(|_| EmulatorError::InvalidDisc("primary volume descriptor is truncated"))?;
     let root = parse_record(&primary[ROOT_DIRECTORY_OFFSET..])?.ok_or(
@@ -78,7 +78,7 @@ pub fn read_file(disc: &DiscImage, file: DiscFile) -> Result<Vec<u8>, EmulatorEr
     let mut data = Vec::with_capacity(file.size as usize);
     for index in 0..sector_count {
         let sector = disc.read_sector(file.lba + index)?;
-        data.extend_from_slice(sector);
+        data.extend_from_slice(&sector);
     }
     data.truncate(file.size as usize);
     Ok(data)
