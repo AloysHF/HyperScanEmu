@@ -12,6 +12,16 @@ standalone adapter -------------------+
 libretro adapter ---------------------+
 ```
 
+## Crate Structure
+
+```text
+crates/
+├── hyperscanemu-core/      # Platform-independent emulator state and execution
+├── hyperscanemu-media/     # Checked BIN/CUE/ZIP host-media loading
+├── hyperscanemu/           # Headless/standalone host adapter
+└── hyperscanemu-libretro/  # libretro ABI boundary
+```
+
 ## Current boundary
 
 - `hyperscanemu-core` owns target behavior and deterministic state.
