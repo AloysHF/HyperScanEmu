@@ -41,6 +41,12 @@ the tested titles and gameplay milestones.
 
 ### Standalone Mode
 
+Running `hyperscan-emu` without any arguments opens a GUI launcher (pick a
+`.bin`, `.cue`, or `.zip` disc image and an optional firmware directory, or drag
+them in; preview and copy the equivalent command line, and add extra CLI
+arguments via a picker with completions and live validation). Passing any
+argument keeps the command-line behaviour below unchanged.
+
 There are no subcommands. Pass the media path first:
 
 ```bash

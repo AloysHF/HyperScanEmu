@@ -10,11 +10,22 @@ use hyperscanemu_media::load_disc;
 mod audio_output;
 mod cli;
 mod input;
+mod launcher;
 mod standalone;
 
 use cli::{Cli, PlayOptions};
 
 fn main() -> Result<()> {
+    // Bare executable (for example a Windows double-click) opens the shared
+    // launcher instead of printing a CLI error into a console that vanishes.
+    // Any argument keeps the existing command-line behaviour unchanged.
+    if std::env::args_os().len() == 1 {
+        return launcher::run();
+    }
+    run_cli()
+}
+
+fn run_cli() -> Result<()> {
     let args = Cli::parse();
 
     if args.inspect {
